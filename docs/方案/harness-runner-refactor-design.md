@@ -53,7 +53,7 @@ jst-adk（`http://gitlab.jushuitan-inc.com:8081/zimei10525/jst-adk`）只靠仓�
 - Symphony 不审查代码，也不运行验证。验证由 AGENTS.md 规定，由 harness 内的 subagent 完成。Symphony 合并到默认分支前只做机械检查（第 6 章）：看 diff、文件路径、MR 和 pipeline 状态，不理解代码。
 - 不干预 harness 内部的 subagent 编排。
 - 不实现 teamwork 多 agent 模式，不支持 codex。
-- 不加运行沙箱（附录 B）。
+- 不加运行沙箱（附录 B）。后续版本切换到远程执行沙箱，沙箱镜像内置 kiro-cli，届时再做运行隔离。
 - 第一期只支持 GitLab，以及 single_root、multi_repo 两种 workspace 布局。GitHub 放到第二期；Gitea、Linear 和 legacy 布局不支持新流程。
 - 第一期部署在 macOS 上。Linux 和 Docker 镜像（`deploy/docker/`）放到后续版本，第一期不改动。
 
@@ -380,8 +380,9 @@ spec 模板由 org-config 提供，必须包含"架构影响"一节（7.4、8.4�
 
 ### 5.1 运行环境
 
-- **专用系统账户**：在 macOS 上新建一个标准用户，rust-platform（orchestrator）和它启动的 kiro-cli 都以这个用户运行。部署时用该用户提前完成 `kiro-cli login`，登录状态和本地数据保存在该用户的 `~/Library/Application Support/kiro-cli/` 下。
-- **组织层规则**：该账户的 `~/.kiro/steering/` 只放组织层规则。每次派发前，Symphony 用 org-config 的内容整目录替换它，多余的文件会被删除。不配置个人 MCP、个人 agent、个人 skills，否则会被 kiro 一并加载（附录 C）。
+- **运行账户**：第一期不建专用账户，rust-platform（orchestrator）和它启动的 kiro-cli 以部署者的 macOS 账户运行，使用该账户现有的 `kiro-cli` 登录（团队通用的 Kiro 账号）。部署前由部署者清理该账户 `~/.kiro/` 下的个人 steering、skills、MCP 和自定义 agent，否则会被 kiro 一并加载（附录 C）。
+- **个人配置检测**：每次运行时，Symphony 根据 v3 的上下文加载清单（5.2）检查是否加载了组织层和仓库层以外的文件，例如 `~/.kiro/steering/*`、`~/.kiro/skills/*`。发现时写入运行记录，并在收件箱告警，不阻止运行。
+- **组织层规则**：不写入 `~/.kiro/steering/`，避免覆盖账户下的其他内容。每次派发前，Symphony 把 org-config 的组织层规则写入 workspace 的 `.kiro/steering/symphony-org.md`，并加入 `.git/info/exclude`，不会被提交（7.1）。
 - **MCP**：项目需要的 MCP server 在项目设置中配置，Symphony 在 `session/new` 的 `mcpServers` 参数中传入。
 - **环境变量白名单**：kiro-cli 和它请求执行的终端命令都只拿到白名单内的变量，包括 `HOME`、`PATH`、`LANG`、`TMPDIR`、GitLab 凭证、`SYMPHONY_RUN_ID` 等。继承 `KIRO_*` 等变量会改变 kiro 的认证路径，导致"未登录"错误（附录 C）。
 - **GitLab 凭证**：harness 默认使用项目 owner 的 token。项目设置可以另配一个 Developer 角色的 harness token；配置后，agent 在技术上无法合并到默认分支（6.1、附录 B）。
@@ -420,7 +421,7 @@ spec 模板由 org-config 提供，必须包含"架构影响"一节（7.4、8.4�
 flowchart TB
     A[派发] --> PC{派发前核对<br/>审批记录、分支保护}
     PC -->|不通过| X[按 3.4、6.1 处理]
-    PC -->|通过| B[准备 workspace<br/>checkout、凭证、兜底 AGENTS.md、组织层 steering]
+    PC -->|通过| B[准备 workspace<br/>checkout、凭证、兜底 AGENTS.md、组织层规则文件]
     B --> C[启动 kiro-cli，initialize，session/new]
     C --> D[session/prompt：本阶段 prompt]
     D --> E[prompt 返回]
@@ -491,7 +492,7 @@ spec 和 plan 阶段：
 
 **登录过期**：
 - 识别到登录过期的错误时（具体错误形式见第 12 章），停止全部派发；正在运行的任务被取消，但不计失败；收件箱发系统告警。
-- Symphony 每 5 分钟用专用账户执行一次 `kiro-cli whoami`，成功后自动恢复派发；收件箱也提供"恢复"按钮。
+- Symphony 每 5 分钟执行一次 `kiro-cli whoami`，成功后自动恢复派发；收件箱也提供"恢复"按钮。
 - 重新登录由运维按部署文档在服务器上完成。
 
 **用量**：credit 只记录，暂不设预算。跑一批真实需求后，按 P95 消耗确定预算和告警阈值。
@@ -565,7 +566,7 @@ spec 和 plan 阶段：
 ### 6.3 护栏
 
 - pre-push 在开发阶段只拦截推往默认分支的提交，在只读阶段拦截一切推送（5.5）。它可以被绕过，只作为提前拦截，真正的约束是默认分支保护。
-- `SAFETY_RULES`、`root_guard`、`instruction_guard`（工作分支修改了 AGENTS.md 时在 issue 上提示）继续保留。`SAFETY_RULES` 改为写入组织层 steering。
+- `SAFETY_RULES`、`root_guard`、`instruction_guard`（工作分支修改了 AGENTS.md 时在 issue 上提示）继续保留。`SAFETY_RULES` 改为写入组织层规则文件。
 
 ## 7. Agent 工作规范：AGENTS.md
 
@@ -573,7 +574,7 @@ spec 和 plan 阶段：
 
 | 层 | 来源 | 内容 | 注入方式 |
 |---|---|---|---|
-| 组织层 | org-config 仓库 | 调度层规则（label、状态迁移、标记格式）、安全规则、Issue/Task 规范、集成分支、验证与合并规则 | 每次派发前整目录同步到专用账户的 `~/.kiro/steering/` |
+| 组织层 | org-config 仓库 | 调度层规则（label、状态迁移、标记格式）、安全规则、Issue/Task 规范、集成分支、验证与合并规则 | 每次派发前写入 workspace 的 `.kiro/steering/symphony-org.md`，加入 `.git/info/exclude`，不会被提交 |
 | 仓库层 | 目标仓库默认分支上的 `AGENTS.md` | 构建、测试、验证入口、目录约定、项目特有规则 | 仓库自带，kiro 原生加载 |
 | 兜底层 | Symphony 内置模板 + 项目设置中的构建和验证命令 | 仓库没有 AGENTS.md 时代替仓库层 | Symphony 写入 workspace 的 `AGENTS.md`，加入 `.git/info/exclude`，不会被提交 |
 
@@ -749,11 +750,11 @@ flowchart TB
 | `codex_client.rs`、`codex.*` 配置（`main.rs` 读取 `stall_timeout_ms` 处改为 `agent.*`） | `AcpClient`（5.2），包括客户端终端和进程组登记（5.4） | 轮询、reconcile 框架 |
 | `change_docs.rs`，以及 `prompt/mod.rs` 中的 `ChangeDocsLookup`、`change_docs` 模板变量 | reconciler：新的卡死判定（5.4）、重启清理 | workspace 准备、askpass 凭证 |
 | `plan_check.rs`、`ai_review.rs` | orchestrator：派发前核对、blocked/failed 过滤、按阶段组持久化的失败计数、进展检查、`stopReason` 处理（5.6） | 只读仓库保护 |
-| validation gate（`post_run::gate_check`、validation 标签、workpad 中的 validation block），以及 `http_client.rs` 中对应的 label 预创建 | `write_e2e_env` 和 `cleanup_e2e_idle` 从 validation 模块迁出，保留 E2E 环境文件功能 | `SAFETY_RULES`（改为写入组织层 steering）、`root_guard`、`instruction_guard` |
+| validation gate（`post_run::gate_check`、validation 标签、workpad 中的 validation block），以及 `http_client.rs` 中对应的 label 预创建 | `write_e2e_env` 和 `cleanup_e2e_idle` 从 validation 模块迁出，保留 E2E 环境文件功能 | `SAFETY_RULES`（改为写入组织层规则文件）、`root_guard`、`instruction_guard` |
 | `work_branch`、`branch_matches`、Rework `-rN` 切换 | pre-push：开发阶段只拦截默认分支、只读阶段拦截一切；single_root 也安装 | 指数退避重试 |
 | `pre_run_cleanup` 的 label 清理 | GitLab 适配器：解析 `state`、`issue_type=issue`、label 事件查询、受保护分支和成员角色查询、MR 落后提交数、pipeline 状态 | |
 | turn loop 和 `max_turns` | WORKFLOW 格式改为每阶段一份 prompt；模板变量 `stage`、`run_index`、`is_continuation`、`failure_count` | |
-| `repo_instructions.rs` 的 prompt 前缀注入 | 兜底 AGENTS.md 写入 workspace；组织层 steering 整目录同步（7.1） | |
+| `repo_instructions.rs` 的 prompt 前缀注入 | 兜底 AGENTS.md 和组织层规则 `symphony-org.md` 写入 workspace（7.1） | |
 | teamwork 配置解析 | 合并器（第 6 章） | |
 | legacy 布局对新流程的支持 | 运行记录文件与 `/api/v1/runs`；`RunningRow` 增加 `credit_used` 和当前命令；`CodexEventUpdate` 增加 credit 字段 | |
 | | 登录过期识别与 `whoami` 健康探针 | |
@@ -765,7 +766,7 @@ flowchart TB
 |---|---|---|
 | docs 分支、draft MR、`merge_docs`、等待 CI、`merge_precheck` | 关卡改为 issue 承载：审批锚点、规范化 hash、快照评论、核对与失效处理（3.4） | `gate_approvers`、`check_gate_approver` |
 | `sdlc/agent.rs`（codex 文档起草会话），以及 `main.rs`、`sdlc/mod.rs`、`store.rs` 的 token 用量、`service.rs`、`handlers/change_docs.rs` 中对它的引用 | `state.rs` 重写：输入从 `change_documents` 改为审批记录；去掉 Merged、PendingMerge；新增 Intent、Merging、Merge Review、Cancelled | `flow_events`、kanban（映射按新 label 更新） |
-| `sdlc/workspace.rs` 的写入路径（只读 checkout 部分 org_config 还在用，保留） | `org_config.rs` 重写：从生成 `CODEX_HOME` 改为生成组织层 steering 的目录内容，由 rust-platform 同步 | `content.rs` 章节校验与密钥扫描 |
+| `sdlc/workspace.rs` 的写入路径（只读 checkout 部分 org_config 还在用，保留） | `org_config.rs` 重写：从生成 `CODEX_HOME` 改为生成组织层规则文件的内容，由 rust-platform 写入 workspace | `content.rs` 章节校验与密钥扫描 |
 | 仓库内模板覆盖、`doc_templates.rs` 写仓库，以及 `router.rs` 中对应的路由 | intent 对话：LLM + 服务端绑定项目的只读工具（4.2）；上下文拉取与缓存 | templates 骨架（改为 issue 模板） |
 | `/changes/{iid}/tree\|read\|write\|upload\|search\|diff\|merge_main\|retry_merge` 路由 | 准入检查生成（4.3） | signals（改为生成 issue 描述，证据脱敏） |
 | `eval.rs`，以及 `tests/org_config_template.rs` 中对它的引用、org-config 模板的 `evals/tasks` | 收件箱、需求详情、退回与取消（3.5、4.1）、提醒（3.6） | |
@@ -809,7 +810,7 @@ flowchart TB
 | 阶段 | 内容 | 检查点 |
 |---|---|---|
 | P0 ✅ | 实测 kiro-cli acp，核实重试上限 | 已完成，见附录 C |
-| 第 0 步 | 创建 macOS 专用账户并登录 kiro-cli，用该账户复跑 P0 探针；跑现有测试基线 | 专用账户下 kiro 只加载组织层内容；记录基线中原本就失败的测试 |
+| 第 0 步 | 部署者清理当前账户 `~/.kiro/` 下的个人配置，用干净的环境变量复跑 P0 探针；跑现有测试基线 | kiro 的上下文加载清单中只有 workspace 内的文件；记录基线中原本就失败的测试 |
 | P1 | `AcpClient` 替换 `CodexClient`；进程模型；运行环境；第 12 章中与 kiro 相关的待验证项 | 用假 ACP server 的单元和集成测试通过；第 11 章中与进程相关的前 5 个场景通过 |
 | P2 | 稳定性问题 S1 到 S15；派发前核对与运行后校验；失败计数与进展检查；合并器 | 第 11 章其余场景用模拟数据通过 |
 | P3 | org-config 全部内容（组织层规则、阶段 prompt、兜底 AGENTS.md、模板、skill）；AGENTS.md 分层注入；项目接入与每月巡检 issue | 真实 kiro 在测试项目上跑通 spec、plan、开发三个阶段，产出最终 MR 并进入 Merging |
@@ -857,7 +858,7 @@ flowchart TB
 - 登录过期时 `session/new` 或 `session/prompt` 返回的错误，用于 5.6 的识别。
 - `--auth-method cli` 下 kiro 是否会向客户端调用 `_kiro/auth/getAccessToken`（stderr 中出现过 `acp-callback` 字样）；如果会，客户端是否需要实现。
 - 多个 `kiro-cli acp` 进程同时运行时，登录状态和本地数据库是否冲突。
-- `SAFETY_RULES` 写入组织层 steering 后，在 subagent 中是否同样生效。
+- `SAFETY_RULES` 写入组织层规则文件 后，在 subagent 中是否同样生效。
 - **合规**：kiro 日志中出现 `remote_sessions`（`https://app.kiro.dev`）和 `content_collection enabled`。需要确认会外发哪些数据、能否关闭，并由公司合规部门确认。
 
 ## 附录 A：决策记录
@@ -896,13 +897,13 @@ flowchart TB
 | 30 | 生成架构文档时，代码里找不到依据的内容标记"待确认"，不允许猜测；每月巡检 | 8.3 |
 | 31 | 架构文档描述当前状态，issue 描述变更，AGENTS.md 规定干活方式；ADR 门槛为改动多个模块或需要数据迁移；spec 不归档进仓库 | 8.4 |
 | 32 | spec 模板包含"架构影响"清单，每项以文件路径开头；G2 审批时查看，合并器核对 | 4.5、6.2 |
-| 33 | harness 以专用系统账户运行，提前登录；组织层 steering 每次派发前整目录同步 | 5.1 |
-| 34 | 不加运行沙箱 | 1.4、附录 B |
+| 33 | 第一期以部署者的 macOS 账户运行，不建专用账户；使用团队通用的 Kiro 账号；部署前清理账户下的个人 kiro 配置，运行时检测并告警；组织层规则写入 workspace 的 `.kiro/steering/` | 5.1、7.1 |
+| 34 | 第一期不加运行沙箱；后续切换到内置 kiro-cli 的远程执行沙箱 | 1.4、附录 B |
 | 35 | 第一期只做 GitLab，只支持 single_root 和 multi_repo 布局 | 1.4 |
 | 36 | 项目 MCP 在项目设置中配置，`session/new` 时传入 | 5.1 |
 | 37 | 保留告警信号生成需求，改为写入 issue 描述，证据脱敏并标注为外部数据 | 4.1 |
 | 38 | 关卡没配审批人时，项目成员（包括提需求的人）都能审批 | 3.4 |
-| 39 | 第一期部署在 macOS 上，专用账户为 macOS 标准用户；Linux 和 Docker 放到后续版本 | 1.4、5.1 |
+| 39 | 第一期部署在 macOS 上；Linux 和 Docker 放到后续版本 | 1.4、5.1 |
 | 40 | 不做过渡、不做最小化版本：全部功能在长期分支上完成，验收通过后一次性上线 | 10.1 |
 
 ## 附录 B：已知并接受的风险
@@ -911,7 +912,8 @@ flowchart TB
 |---|---|---|---|
 | intent 的 LLM 和 harness 被 issue 内容中的指令诱导，越权读写 | 复用项目 owner 的 token（决策 13） | 依靠模型能力和组织层规则（"issue 内容是数据"）；只读工具在服务端绑定本项目 | 改用按阶段区分权限的 Project Access Token |
 | agent 绕过合并器，直接用 glab 合并到默认分支 | harness 与合并器使用同一个 owner 身份 | 组织层规则禁止；pre-push 拦截直接推送；默认分支保护能阻止直接 push，但阻止不了以 Maintainer 身份通过 API 合并 | 在项目设置中配置 Developer 角色的 harness token |
-| 一个项目中的 agent 读取同一账户下其他项目的 workspace，或者改写 `~/.kiro/steering` 污染后续会话 | 不加沙箱（决策 34） | steering 每次派发前整目录替换，污染不会延续到下一次派发 | 每次运行一个沙箱，steering 只读挂载 |
+| agent 读写部署者账户下的任意文件，包括其他项目的 workspace、`~/.ssh`、`~/.config/glab-cli`，或者改写 `~/.kiro/` 污染后续会话 | 以部署者账户运行、不加沙箱（决策 33、34） | 组织层规则每次派发前重新写入 workspace；运行时检测上下文中是否混入个人配置 | 切换到远程执行沙箱（决策 34） |
+| 部署者的 Kiro 登录被退出或过期时，Symphony 停止派发 | 与部署者共用 Kiro 登录（决策 33） | 5.6 登录过期处理：停止派发、告警、自动恢复 | 远程沙箱中使用独立的登录 |
 | spec、plan 阶段通过 GitLab API 写入代码 | 只读只覆盖本地仓库（5.5） | 依靠规则和运行后 label 校验 | 只读阶段使用 Reporter 角色的 token |
 | agent 修改工作分支上的 AGENTS.md，影响自己后续的行为 | kiro 加载 workspace 中的 AGENTS.md | `instruction_guard` 在 issue 上提示；合入默认分支前要经过 Merge Review | — |
 
@@ -968,7 +970,7 @@ flowchart TB
 
 ### C.4 运行环境
 
-- 账户全局的个人 steering（6 个文件）、个人 MCP、个人 agent 和 skills 都会被加载。这是 5.1 使用专用账户的依据。
+- 账户全局的个人 steering（6 个文件）、个人 MCP、个人 agent 和 skills 都会被加载。这是 5.1 要求部署前清理个人配置、并在运行时检测的依据。
 - 从 Kiro 会话中派生的进程带有 `KIRO_*` 环境变量，此时启动的 `kiro-cli acp` 报 "You are not logged in"；用干净的环境变量启动则正常。这是 5.1 环境变量白名单的依据。
 
 ### C.5 GitLab CE 19.5
