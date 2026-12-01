@@ -986,3 +986,18 @@ flowchart TB
 - GitLab 适配器不解析 issue 的 `state`，状态只由 label 推出；候选查询只带 `labels` 和 `state=opened` 两个参数。
 - `LiveSession.turn_count` 从不递增。
 - `InputRequired` 直接作为错误返回。
+
+
+### C.7 测试基线
+
+2026-11-30 在 `feat/harness-refactor` 分支起点（`283f182`）运行：
+
+| 范围 | 命令 | 结果 |
+|---|---|---|
+| Rust workspace | `cargo test --workspace --no-fail-fast` | 76 个测试目标；1454 个通过，1 个失败，58 个忽略 |
+| web-frontend | `npx vitest run`（Node v22） | 45 个测试文件、318 个测试全部通过；退出码为 1，因为有 1 个未处理错误 |
+
+原本就存在的问题（上线条件中"没有新增失败"以此为准）：
+
+- `rust-platform/tests/multi_repo_http_auth.rs` 的 `partial_clone_checkout_authenticates_lazy_blob_fetch` 失败：`git config uploadpack.allowFilter true` 报 `fatal: not in a git directory`，与本机 git 环境有关。
+- `web-frontend/src/components/workbench/__tests__/FlowGatePanel.test.tsx` 运行时出现未处理错误 "Rendered fewer hooks than expected"。该组件在 P4 中改造。
