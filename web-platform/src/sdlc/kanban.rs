@@ -62,6 +62,13 @@ const MAP: &[(&str, StageColumn, &str)] = &[
     ("Merging", StageColumn::Deploy, "合并中"),
 ];
 
+/// Labels the runner adds when an agent hands off on a blocker
+/// (rust-platform `agent::validation`); they override the sub-state.
+const BLOCKED: &[(&str, &str)] = &[
+    ("blocked-access", "阻塞：缺工具或权限"),
+    ("validation-blocked", "阻塞：验证未通过"),
+];
+
 /// Labels that mark a status (used to detect label anomalies).
 pub fn flow_labels() -> impl Iterator<Item = &'static str> {
     MAP.iter().map(|(l, _, _)| *l)
@@ -96,6 +103,15 @@ pub fn place_open(labels: &[String]) -> Placement {
         .filter(|(l, _, _)| labels.iter().any(|x| x == l))
         .collect();
     let anomaly = hits.iter().filter(|(l, _, _)| *l != "Backlog").count() > 1;
+    let mut p = place_by_status(&hits, anomaly);
+    if let Some((_, sub)) = BLOCKED.iter().find(|(l, _)| labels.iter().any(|x| x == l)) {
+        p.sub_state = sub.to_string();
+        p.waiting_human = true;
+    }
+    p
+}
+
+fn place_by_status(hits: &[&(&str, StageColumn, &str)], anomaly: bool) -> Placement {
     match hits.iter().max_by_key(|(_, c, _)| *c) {
         // Within the winning column take the last (most advanced) mapping.
         Some((_, col, _)) => {
@@ -226,6 +242,18 @@ mod tests {
         );
         assert!(place_open(&l(&["Human Review"])).waiting_human);
         assert_eq!(place_closed().column, StageColumn::Maintain);
+    }
+
+    #[test]
+    fn blocked_hand_off_is_shown_as_blocked() {
+        let p = place_open(&l(&["Human Review", "blocked-access", "track:full"]));
+        assert_eq!(p.column, StageColumn::Deploy);
+        assert_eq!(p.sub_state, "阻塞：缺工具或权限");
+        assert!(p.waiting_human);
+        let p = place_open(&l(&["Human Review", "validation-blocked"]));
+        assert_eq!(p.sub_state, "阻塞：验证未通过");
+        assert!(p.waiting_human);
+        assert_eq!(place_open(&l(&["Human Review"])).sub_state, "待审 MR");
     }
 
     #[test]

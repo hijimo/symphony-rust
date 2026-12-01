@@ -65,6 +65,8 @@ export function waitedFor(iso: string, now = Date.now()): string {
 
 const SUB_STATE_COLOR: Record<string, 'error' | 'info' | 'success'> = {
   合并失败: 'error',
+  '阻塞：缺工具或权限': 'error',
+  '阻塞：验证未通过': 'error',
   '等待 CI': 'info',
   已批准待合并: 'success',
 };
