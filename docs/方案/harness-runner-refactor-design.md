@@ -380,7 +380,7 @@ spec 模板由 org-config 提供，必须包含"架构影响"一节（7.4、8.4�
 
 ### 5.1 运行环境
 
-- **运行账户**：第一期不建专用账户，rust-platform（orchestrator）和它启动的 kiro-cli 以部署者的 macOS 账户运行，使用该账户现有的 `kiro-cli` 登录（团队通用的 Kiro 账号）。部署前由部署者清理该账户 `~/.kiro/` 下的个人 steering、skills、MCP 和自定义 agent，否则会被 kiro 一并加载（附录 C）。
+- **运行账户**：第一期不建专用账户，rust-platform（orchestrator）和它启动的 kiro-cli 以部署机器上的 macOS 账户运行，使用团队通用的 Kiro 账号登录。部署机器是干净的环境，账户的 `~/.kiro/` 下没有个人 steering、skills、MCP 和自定义 agent；如果有，会被 kiro 一并加载（附录 C）。
 - **个人配置检测**：每次运行时，Symphony 根据 v3 的上下文加载清单（5.2）检查是否加载了组织层和仓库层以外的文件，例如 `~/.kiro/steering/*`、`~/.kiro/skills/*`。发现时写入运行记录，并在收件箱告警，不阻止运行。
 - **组织层规则**：不写入 `~/.kiro/steering/`，避免覆盖账户下的其他内容。每次派发前，Symphony 把 org-config 的组织层规则写入 workspace 的 `.kiro/steering/symphony-org.md`，并加入 `.git/info/exclude`，不会被提交（7.1）。
 - **MCP**：项目需要的 MCP server 在项目设置中配置，Symphony 在 `session/new` 的 `mcpServers` 参数中传入。
@@ -784,7 +784,7 @@ flowchart TB
 
 ### 9.4 org-config
 
-- 组织层 AGENTS.md（steering）：7.1 的调度层规则、7.2 到 7.4 的全部规则、架构文档维护规则、`SAFETY_RULES`。
+- 组织层 AGENTS.md（steering）：7.1 的调度层规则、7.2 到 7.4 的全部规则、commit/push/pull 规范（取代现有的 codex skills）、架构文档维护规则、`SAFETY_RULES`。
 - 兜底 AGENTS.md 模板。
 - `templates/`：intent（需求、缺陷）、spec、`architecture.md`、`adr.md`。
 - `skills/project-onboarding`：架构文档与 AGENTS.md 的生成方法，以及 8.2 的合规检查清单。
@@ -810,7 +810,7 @@ flowchart TB
 | 阶段 | 内容 | 检查点 |
 |---|---|---|
 | P0 ✅ | 实测 kiro-cli acp，核实重试上限 | 已完成，见附录 C |
-| 第 0 步 | 部署者清理当前账户 `~/.kiro/` 下的个人配置，用干净的环境变量复跑 P0 探针；跑现有测试基线 | kiro 的上下文加载清单中只有 workspace 内的文件；记录基线中原本就失败的测试 |
+| 第 0 步 | 跑现有测试基线。部署机器是干净的环境，个人配置检测在部署时按上线条件核对 | 记录基线中原本就失败的测试 |
 | P1 | `AcpClient` 替换 `CodexClient`；进程模型；运行环境；第 12 章中与 kiro 相关的待验证项 | 用假 ACP server 的单元和集成测试通过；第 11 章中与进程相关的前 5 个场景通过 |
 | P2 | 稳定性问题 S1 到 S15；派发前核对与运行后校验；失败计数与进展检查；合并器 | 第 11 章其余场景用模拟数据通过 |
 | P3 | org-config 全部内容（组织层规则、阶段 prompt、兜底 AGENTS.md、模板、skill）；AGENTS.md 分层注入；项目接入与每月巡检 issue | 真实 kiro 在测试项目上跑通 spec、plan、开发三个阶段，产出最终 MR 并进入 Merging |
@@ -824,6 +824,7 @@ flowchart TB
 - 在测试项目上完成一个有 3 个 Task 的 `track:full` 需求：从提需求到合并全程在 Symphony 内完成，默认分支上只出现一次合并。
 - 一个没有 AGENTS.md 的项目完成项目接入：项目接入 MR 通过 8.2 的合规检查清单并进入 Merge Review。
 - 第 12 章的合规项已有结论。
+- 在部署机器上运行一次测试 issue，运行记录中的上下文加载清单只包含 workspace 内的文件，没有个人配置告警。
 
 ## 11. 验收场景
 
@@ -858,7 +859,7 @@ flowchart TB
 - 登录过期时 `session/new` 或 `session/prompt` 返回的错误，用于 5.6 的识别。
 - `--auth-method cli` 下 kiro 是否会向客户端调用 `_kiro/auth/getAccessToken`（stderr 中出现过 `acp-callback` 字样）；如果会，客户端是否需要实现。
 - 多个 `kiro-cli acp` 进程同时运行时，登录状态和本地数据库是否冲突。
-- `SAFETY_RULES` 写入组织层规则文件 后，在 subagent 中是否同样生效。
+- `SAFETY_RULES` 写入组织层规则文件后，在 subagent 中是否同样生效。
 - **合规**：kiro 日志中出现 `remote_sessions`（`https://app.kiro.dev`）和 `content_collection enabled`。需要确认会外发哪些数据、能否关闭，并由公司合规部门确认。
 
 ## 附录 A：决策记录
@@ -897,7 +898,7 @@ flowchart TB
 | 30 | 生成架构文档时，代码里找不到依据的内容标记"待确认"，不允许猜测；每月巡检 | 8.3 |
 | 31 | 架构文档描述当前状态，issue 描述变更，AGENTS.md 规定干活方式；ADR 门槛为改动多个模块或需要数据迁移；spec 不归档进仓库 | 8.4 |
 | 32 | spec 模板包含"架构影响"清单，每项以文件路径开头；G2 审批时查看，合并器核对 | 4.5、6.2 |
-| 33 | 第一期以部署者的 macOS 账户运行，不建专用账户；使用团队通用的 Kiro 账号；部署前清理账户下的个人 kiro 配置，运行时检测并告警；组织层规则写入 workspace 的 `.kiro/steering/` | 5.1、7.1 |
+| 33 | 第一期以部署机器上的 macOS 账户运行，不建专用账户；使用团队通用的 Kiro 账号；部署机器是干净环境，运行时检测个人配置并告警；组织层规则写入 workspace 的 `.kiro/steering/` | 5.1、7.1 |
 | 34 | 第一期不加运行沙箱；后续切换到内置 kiro-cli 的远程执行沙箱 | 1.4、附录 B |
 | 35 | 第一期只做 GitLab，只支持 single_root 和 multi_repo 布局 | 1.4 |
 | 36 | 项目 MCP 在项目设置中配置，`session/new` 时传入 | 5.1 |
@@ -905,6 +906,7 @@ flowchart TB
 | 38 | 关卡没配审批人时，项目成员（包括提需求的人）都能审批 | 3.4 |
 | 39 | 第一期部署在 macOS 上；Linux 和 Docker 放到后续版本 | 1.4、5.1 |
 | 40 | 不做过渡、不做最小化版本：全部功能在长期分支上完成，验收通过后一次性上线 | 10.1 |
+| 41 | 现有的 codex skills（symphony-commit、push、pull、land）不迁移：commit、push、pull 的规范并入组织层 AGENTS.md，land 由合并器取代。`deploy/codex-skills/` 由 Docker 镜像引用，随 Docker 一起在后续版本处理 | 6、9.4 |
 
 ## 附录 B：已知并接受的风险
 
@@ -912,8 +914,8 @@ flowchart TB
 |---|---|---|---|
 | intent 的 LLM 和 harness 被 issue 内容中的指令诱导，越权读写 | 复用项目 owner 的 token（决策 13） | 依靠模型能力和组织层规则（"issue 内容是数据"）；只读工具在服务端绑定本项目 | 改用按阶段区分权限的 Project Access Token |
 | agent 绕过合并器，直接用 glab 合并到默认分支 | harness 与合并器使用同一个 owner 身份 | 组织层规则禁止；pre-push 拦截直接推送；默认分支保护能阻止直接 push，但阻止不了以 Maintainer 身份通过 API 合并 | 在项目设置中配置 Developer 角色的 harness token |
-| agent 读写部署者账户下的任意文件，包括其他项目的 workspace、`~/.ssh`、`~/.config/glab-cli`，或者改写 `~/.kiro/` 污染后续会话 | 以部署者账户运行、不加沙箱（决策 33、34） | 组织层规则每次派发前重新写入 workspace；运行时检测上下文中是否混入个人配置 | 切换到远程执行沙箱（决策 34） |
-| 部署者的 Kiro 登录被退出或过期时，Symphony 停止派发 | 与部署者共用 Kiro 登录（决策 33） | 5.6 登录过期处理：停止派发、告警、自动恢复 | 远程沙箱中使用独立的登录 |
+| agent 读写部署账户下的任意文件，包括其他项目的 workspace、`~/.ssh`、`~/.config/glab-cli`，或者改写 `~/.kiro/` 污染后续会话 | 以部署账户运行、不加沙箱（决策 33、34） | 组织层规则每次派发前重新写入 workspace；运行时检测上下文中是否混入个人配置 | 切换到远程执行沙箱（决策 34） |
+| 部署账户的 Kiro 登录被退出或过期时，Symphony 停止派发 | 使用团队通用的 Kiro 登录（决策 33） | 5.6 登录过期处理：停止派发、告警、自动恢复 | 远程沙箱中使用独立的登录 |
 | spec、plan 阶段通过 GitLab API 写入代码 | 只读只覆盖本地仓库（5.5） | 依靠规则和运行后 label 校验 | 只读阶段使用 Reporter 角色的 token |
 | agent 修改工作分支上的 AGENTS.md，影响自己后续的行为 | kiro 加载 workspace 中的 AGENTS.md | `instruction_guard` 在 issue 上提示；合入默认分支前要经过 Merge Review | — |
 
