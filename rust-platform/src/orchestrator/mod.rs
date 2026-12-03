@@ -651,8 +651,8 @@ impl Orchestrator {
             }
 
             // Requirement-flow admission (design §3.1, §3.4).
-            let (issue, stage) = match self.admit(&issue).await {
-                flow::Admission::Run(issue, stage) => (*issue, stage),
+            let (issue, run) = match self.admit(&issue).await {
+                flow::Admission::Run(issue, run) => (*issue, run),
                 flow::Admission::Merge(fresh) => {
                     self.run_merger(*fresh).await;
                     continue;
@@ -665,7 +665,7 @@ impl Orchestrator {
 
             // Claim and spawn worker
             self.state.claimed.insert(issue.id.clone());
-            self.spawn_worker_with_attempt(issue, None, stage);
+            self.spawn_worker_with_attempt(issue, None, run);
         }
     }
 
@@ -674,8 +674,9 @@ impl Orchestrator {
         &mut self,
         issue: Issue,
         retry_attempt: Option<u32>,
-        stage: Option<crate::stage::Stage>,
+        run: Option<crate::stage::StageRun>,
     ) {
+        let stage = run.map(|r| r.stage);
         let issue_id = issue.id.clone();
         let issue_id_for_spawn = issue_id.clone();
         let identifier = issue.identifier.clone();
@@ -739,7 +740,7 @@ impl Orchestrator {
                 .launch(LaunchRequest {
                     issue: agent_issue,
                     attempt: retry_attempt,
-                    stage,
+                    run,
                     cancel: cancel_child,
                     events: codex_tx,
                 })
@@ -1026,8 +1027,8 @@ impl Orchestrator {
         };
 
         match self.admit(&issue).await {
-            flow::Admission::Run(issue, stage) => {
-                self.spawn_worker_with_attempt(*issue, Some(entry.attempt), stage);
+            flow::Admission::Run(issue, run) => {
+                self.spawn_worker_with_attempt(*issue, Some(entry.attempt), run);
             }
             flow::Admission::Merge(fresh) => {
                 release_claim(&mut self.state, issue_id);
@@ -1191,7 +1192,8 @@ impl RunLauncher for AgentRunnerLauncher {
             prompt_engine,
             req.events,
             req.cancel,
-        );
+        )
+        .with_stage_run(req.run);
         let state_refresher: Arc<dyn IssueStateRefresher> = match &self.tracker {
             Some(t) => Arc::new(TrackerStateRefresher {
                 tracker: t.clone(),

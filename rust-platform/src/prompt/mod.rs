@@ -22,12 +22,77 @@ pub enum PromptError {
 /// Prompt template engine with compiled Liquid templates.
 ///
 /// Supports a main template (for first turn) and an optional continuation
-/// template (for subsequent turns within the same worker session).
+/// template (for subsequent turns within the same worker session). A body
+/// split by `<!-- symphony:prompt stage=<key> -->` lines has one template
+/// per requirement-flow stage (design §3.3).
 pub struct PromptEngine {
-    /// Compiled main template.
+    /// Compiled main template (the `dev` section of a staged body).
     template: Template,
     /// Compiled continuation template (optional, user-defined).
     continuation_template: Option<Template>,
+    /// Per-stage templates keyed by [`STAGE_PROMPT_KEYS`]; empty when the
+    /// body has no stage sections.
+    stages: std::collections::HashMap<String, Template>,
+}
+
+/// Stage sections of a staged workflow body (design §3.3): Todo and
+/// In Progress share `dev`.
+pub const STAGE_PROMPT_KEYS: [&str; 3] = ["spec", "plan", "dev"];
+
+const STAGE_MARKER_PREFIX: &str = "<!-- symphony:prompt stage=";
+
+/// Split a workflow body into one template text per stage: the text before
+/// the first `<!-- symphony:prompt stage=<key> -->` line followed by that
+/// stage's section. `None` when the body has no stage marker.
+pub fn split_stage_prompts(body: &str) -> Result<Option<Vec<(String, String)>>, PromptError> {
+    let mut preamble = String::new();
+    let mut sections: Vec<(String, String)> = Vec::new();
+    for line in body.split_inclusive('\n') {
+        let t = line.trim();
+        if let Some(key) = t
+            .strip_prefix(STAGE_MARKER_PREFIX)
+            .and_then(|r| r.strip_suffix("-->"))
+            .map(str::trim)
+        {
+            if !STAGE_PROMPT_KEYS.contains(&key) {
+                return Err(PromptError::CompileError(format!(
+                    "unknown prompt stage `{key}` (expected one of {})",
+                    STAGE_PROMPT_KEYS.join(", ")
+                )));
+            }
+            if sections.iter().any(|(k, _)| k == key) {
+                return Err(PromptError::CompileError(format!(
+                    "prompt stage `{key}` is defined twice"
+                )));
+            }
+            sections.push((key.to_string(), String::new()));
+            continue;
+        }
+        match sections.last_mut() {
+            Some((_, text)) => text.push_str(line),
+            None => preamble.push_str(line),
+        }
+    }
+    if sections.is_empty() {
+        return Ok(None);
+    }
+    let missing: Vec<&str> = STAGE_PROMPT_KEYS
+        .iter()
+        .copied()
+        .filter(|k| !sections.iter().any(|(s, _)| s == k))
+        .collect();
+    if !missing.is_empty() {
+        return Err(PromptError::CompileError(format!(
+            "workflow prompt has stage sections but none for: {}",
+            missing.join(", ")
+        )));
+    }
+    Ok(Some(
+        sections
+            .into_iter()
+            .map(|(k, text)| (k, format!("{preamble}{}", text.trim_end())))
+            .collect(),
+    ))
 }
 
 impl PromptEngine {
@@ -35,18 +100,7 @@ impl PromptEngine {
     ///
     /// Uses strict mode: unknown variables/filters will fail at render time.
     pub fn compile(template_str: &str) -> Result<Self, PromptError> {
-        let parser = liquid::ParserBuilder::with_stdlib()
-            .build()
-            .map_err(|e| PromptError::CompileError(e.to_string()))?;
-
-        let template = parser
-            .parse(template_str)
-            .map_err(|e| PromptError::CompileError(e.to_string()))?;
-
-        Ok(Self {
-            template,
-            continuation_template: None,
-        })
+        Self::compile_with_continuation(template_str, None)
     }
 
     /// Compile a prompt engine with both main and continuation templates.
@@ -57,19 +111,37 @@ impl PromptEngine {
         let parser = liquid::ParserBuilder::with_stdlib()
             .build()
             .map_err(|e| PromptError::CompileError(e.to_string()))?;
+        let parse = |text: &str| {
+            parser
+                .parse(text)
+                .map_err(|e| PromptError::CompileError(e.to_string()))
+        };
 
-        let template = parser
-            .parse(template_str)
-            .map_err(|e| PromptError::CompileError(e.to_string()))?;
+        let (template, stages) = match split_stage_prompts(template_str)? {
+            Some(sections) => {
+                let mut stages = std::collections::HashMap::new();
+                let mut dev = None;
+                for (key, text) in sections {
+                    if key == "dev" {
+                        // Runs outside the flow use the development prompt.
+                        dev = Some(parse(&text)?);
+                    }
+                    stages.insert(key, parse(&text)?);
+                }
+                let dev = dev.ok_or_else(|| {
+                    PromptError::CompileError("workflow prompt has no dev section".into())
+                })?;
+                (dev, stages)
+            }
+            None => (parse(template_str)?, std::collections::HashMap::new()),
+        };
 
-        let continuation_template = continuation_str
-            .map(|s| parser.parse(s))
-            .transpose()
-            .map_err(|e| PromptError::CompileError(e.to_string()))?;
+        let continuation_template = continuation_str.map(parse).transpose()?;
 
         Ok(Self {
             template,
             continuation_template,
+            stages,
         })
     }
 
@@ -156,6 +228,27 @@ impl PromptEngine {
             KString::from_static("change_docs_status"),
             LiquidValue::Scalar(run.change_docs.status().into()),
         );
+        // Requirement-flow stage globals (design §5.3).
+        let run_index = run.run_index.max(1);
+        globals.insert(
+            KString::from_static("stage"),
+            run.stage
+                .clone()
+                .map(|s| LiquidValue::Scalar(s.into()))
+                .unwrap_or(LiquidValue::Nil),
+        );
+        globals.insert(
+            KString::from_static("run_index"),
+            LiquidValue::Scalar(liquid::model::Scalar::new(i64::from(run_index))),
+        );
+        globals.insert(
+            KString::from_static("failure_count"),
+            LiquidValue::Scalar(liquid::model::Scalar::new(i64::from(run.failure_count))),
+        );
+        globals.insert(
+            KString::from_static("is_continuation"),
+            LiquidValue::Scalar(liquid::model::Scalar::new(turn_number > 1 || run_index > 1)),
+        );
 
         if turn_number > 1 {
             if let Some(ref cont_tmpl) = self.continuation_template {
@@ -170,7 +263,12 @@ impl PromptEngine {
             ));
         }
 
-        self.template
+        let template = run
+            .stage
+            .as_deref()
+            .and_then(|s| self.stages.get(s))
+            .unwrap_or(&self.template);
+        template
             .render(&globals)
             .map_err(|e| PromptError::RenderError(e.to_string()))
     }
@@ -213,6 +311,13 @@ pub struct RunGlobals {
     pub workspace_layout: String,
     /// Approved change documents on the default branch (P2 design §4 B3).
     pub change_docs: ChangeDocsLookup,
+    /// Prompt section of the requirement-flow stage: `spec`, `plan` or
+    /// `dev` (design §3.3). `None` outside the flow.
+    pub stage: Option<String>,
+    /// 1-based run of this stage for the issue; 0 is treated as 1.
+    pub run_index: u32,
+    /// Failures counted for the stage so far (design §5.6).
+    pub failure_count: u32,
 }
 
 /// Result of looking up `docs/changes/<iid>/` before the run.
@@ -393,12 +498,6 @@ fn build_globals(
     globals.insert(
         KString::from_static("max_turns"),
         LiquidValue::Scalar(liquid::model::Scalar::new(max_turns as i64)),
-    );
-
-    // is_continuation
-    globals.insert(
-        KString::from_static("is_continuation"),
-        LiquidValue::Scalar(liquid::model::Scalar::new(turn_number > 1)),
     );
 
     globals
@@ -846,5 +945,82 @@ mod tests {
             .render_with_repos(&make_test_issue(), None, 2, 20, &repos)
             .unwrap();
         assert_eq!(out, "cont 2");
+    }
+
+    fn stage_globals(stage: &str, run_index: u32, failure_count: u32) -> RunGlobals {
+        RunGlobals {
+            stage: Some(stage.to_string()),
+            run_index,
+            failure_count,
+            ..Default::default()
+        }
+    }
+
+    fn render_stage(engine: &PromptEngine, run: &RunGlobals) -> String {
+        engine
+            .render_with_repos_ext(&make_test_issue(), None, 1, 1, &[], run)
+            .unwrap()
+    }
+
+    const STAGED: &str = "Issue {{ issue.identifier }}\n\
+        <!-- symphony:prompt stage=spec -->\nSPEC {{ stage }}\n\
+        <!-- symphony:prompt stage=plan -->\nPLAN\n\
+        <!-- symphony:prompt stage=dev -->\nDEV run {{ run_index }}";
+
+    #[test]
+    fn stage_sections_select_the_prompt_and_share_the_preamble() {
+        let engine = PromptEngine::compile(STAGED).unwrap();
+        let spec = render_stage(&engine, &stage_globals("spec", 1, 0));
+        assert_eq!(spec, "Issue ABC-42\nSPEC spec");
+        let plan = render_stage(&engine, &stage_globals("plan", 1, 0));
+        assert_eq!(plan, "Issue ABC-42\nPLAN");
+        let dev = render_stage(&engine, &stage_globals("dev", 3, 0));
+        assert_eq!(dev, "Issue ABC-42\nDEV run 3");
+        // A run outside the requirement flow gets the development prompt.
+        let plain = engine.render(&make_test_issue(), None, 1, 1).unwrap();
+        assert_eq!(plain, "Issue ABC-42\nDEV run 1");
+    }
+
+    #[test]
+    fn stage_sections_must_be_complete_and_known() {
+        let missing =
+            "<!-- symphony:prompt stage=spec -->\nS\n<!-- symphony:prompt stage=dev -->\nD";
+        let err = PromptEngine::compile(missing).err().unwrap().to_string();
+        assert!(err.contains("plan"), "{err}");
+        let unknown = format!("{STAGED}\n<!-- symphony:prompt stage=review -->\nR");
+        let err = PromptEngine::compile(&unknown).err().unwrap().to_string();
+        assert!(err.contains("review"), "{err}");
+        let twice = format!("{STAGED}\n<!-- symphony:prompt stage=dev -->\nD2");
+        assert!(PromptEngine::compile(&twice).is_err());
+    }
+
+    #[test]
+    fn a_body_without_sections_serves_every_stage() {
+        let engine = PromptEngine::compile("one {{ stage }}").unwrap();
+        assert_eq!(
+            render_stage(&engine, &stage_globals("plan", 1, 0)),
+            "one plan"
+        );
+        assert_eq!(
+            render_stage(&engine, &stage_globals("dev", 1, 0)),
+            "one dev"
+        );
+    }
+
+    #[test]
+    fn stage_run_globals_are_exposed() {
+        let tpl = "{{ stage }}|{{ run_index }}|{{ is_continuation }}|{{ failure_count }}";
+        let engine = PromptEngine::compile(tpl).unwrap();
+        assert_eq!(
+            render_stage(&engine, &stage_globals("spec", 1, 0)),
+            "spec|1|false|0"
+        );
+        assert_eq!(
+            render_stage(&engine, &stage_globals("dev", 4, 2)),
+            "dev|4|true|2"
+        );
+        // Outside the flow: no stage, first run, strict templates still render.
+        let out = engine.render(&make_test_issue(), None, 1, 1).unwrap();
+        assert_eq!(out, "|1|false|0");
     }
 }

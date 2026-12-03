@@ -47,6 +47,23 @@ pub enum StageGroup {
     Dev,
 }
 
+/// A harness run of the requirement flow, as its prompt sees it (design §5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StageRun {
+    pub stage: Stage,
+    /// 1-based: the n-th run of this stage group for the issue.
+    pub run_index: u32,
+    /// Failures the stage group counted before this run.
+    pub failure_count: u32,
+}
+
+impl StageRun {
+    /// Prompt section of the run: `spec`, `plan` or `dev`.
+    pub fn prompt_key(&self) -> Option<&'static str> {
+        self.stage.group().map(StageGroup::as_str)
+    }
+}
+
 impl StageGroup {
     pub fn as_str(self) -> &'static str {
         match self {

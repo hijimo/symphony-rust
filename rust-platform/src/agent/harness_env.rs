@@ -11,6 +11,8 @@ const DROPPED_PREFIXES: &[&str] = &["KIRO_", "CODEX_", "Q_"];
 /// Exact names never passed to the harness.
 const DROPPED_NAMES: &[&str] = &[
     "SYMPHONY_ORG_CONFIG_SHA",
+    // Symphony writes the organization rules into the workspace itself.
+    "SYMPHONY_ORG_CONFIG_DIR",
     "RUST_LOG",
     // web-platform's internal API token (approval records).
     "SYMPHONY_INTERNAL_TOKEN",
@@ -33,6 +35,14 @@ where
         .filter(|(k, _)| !extra.iter().any(|(e, _)| e == k))
         .collect();
     env.extend(extra.iter().cloned());
+    // glab takes only the host from GITLAB_HOST and uses https unless
+    // API_PROTOCOL says otherwise; the deploy machine has no glab config.
+    let http_host = env
+        .iter()
+        .any(|(k, v)| k == "GITLAB_HOST" && v.trim().starts_with("http://"));
+    if http_host && !env.iter().any(|(k, _)| k == "API_PROTOCOL") {
+        env.push(("API_PROTOCOL".to_string(), "http".to_string()));
+    }
     env.sort();
     env
 }
@@ -63,6 +73,7 @@ mod tests {
                 ("KIRO_GATEWAY_API_KEY", "secret"),
                 ("CODEX_HOME", "/h/.codex"),
                 ("SYMPHONY_ORG_CONFIG_SHA", "abc"),
+                ("SYMPHONY_ORG_CONFIG_DIR", "/srv/org-config/abc"),
                 ("SYMPHONY_INTERNAL_TOKEN", "svc"),
                 ("GITLAB_TOKEN", "t"),
             ]),
@@ -70,6 +81,32 @@ mod tests {
         );
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(names, vec!["GITLAB_TOKEN", "HOME", "PATH"]);
+    }
+
+    #[test]
+    fn glab_gets_the_protocol_of_gitlab_host() {
+        // glab ignores the scheme in GITLAB_HOST and uses https unless
+        // API_PROTOCOL says otherwise (no glab config on the deploy machine).
+        let env = harness_env(
+            kv(&[("GITLAB_HOST", "http://gitlab.example.com:8081")]),
+            &[],
+        );
+        assert!(env.contains(&("API_PROTOCOL".to_string(), "http".to_string())));
+
+        let env = harness_env(
+            kv(&[
+                ("GITLAB_HOST", "http://gitlab.example.com:8081"),
+                ("API_PROTOCOL", "https"),
+            ]),
+            &[],
+        );
+        assert!(env.contains(&("API_PROTOCOL".to_string(), "https".to_string())));
+
+        for host in ["gitlab.example.com", "https://gitlab.example.com"] {
+            let env = harness_env(kv(&[("GITLAB_HOST", host)]), &[]);
+            let protocol = env.iter().find(|(k, _)| k == "API_PROTOCOL");
+            assert!(protocol.is_none_or(|(_, v)| v == "https"), "{host}");
+        }
     }
 
     #[test]

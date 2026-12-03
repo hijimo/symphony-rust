@@ -597,8 +597,12 @@ mod single_repo_snapshots {
         assert!(render_template(&ctx).contains("\nreview:\n  enabled: true\n  block_on: none"));
         ctx.ai_review.enabled = false;
         assert!(!render_template(&ctx).contains("\nreview:\n"));
-        // Every template tells the developer agent how to treat AI review comments.
-        for (_, c) in super::snapshot_contexts() {
+        // Every old-flow template tells the developer agent how to treat AI
+        // review comments; GitLab runs the requirement flow without AI review.
+        for (name, c) in super::snapshot_contexts() {
+            if name.starts_with("gitlab") {
+                continue;
+            }
             assert!(render_template(&c).contains("`<!-- symphony:ai-review`"));
         }
     }
@@ -633,10 +637,18 @@ mod single_repo_snapshots {
         let gh = super::snapshot_contexts().remove(2).1;
         assert!(!render_template(&gh).contains("\n  slug: "));
         // The self-verification section exists and no dangling reference is left.
-        let out = render_template(&super::snapshot_contexts().remove(0).1);
+        let out = render_template(&super::snapshot_contexts().remove(2).1);
         assert!(out.contains("## App runtime validation (required)"));
         assert!(!out.contains(".codex/skills/"));
         assert!(out.contains("symphony-land"));
+        // GitLab carries one prompt per requirement-flow stage (design §3.3).
+        let gitlab = render_template(&super::snapshot_contexts().remove(0).1);
+        for stage in ["spec", "plan", "dev"] {
+            assert!(gitlab.contains(&format!("<!-- symphony:prompt stage={stage} -->")));
+        }
+        assert!(gitlab.contains("GitLab 项目 `group/sub/project`"));
+        assert!(gitlab.contains("`origin/dev`"));
+        assert!(!gitlab.contains(".codex/") && !gitlab.contains("symphony-land"));
     }
 
     #[test]
@@ -663,7 +675,8 @@ mod single_repo_snapshots {
     /// blocks, so the *web-layer* render is compared against snapshots that
     /// include them. That the agent-visible prompt (after liquid rendering
     /// with `is_multi_repo = false`) is byte-identical to the pre-multi-repo
-    /// prompt is asserted in rust-platform `tests/multi_repo_templates.rs`.
+    /// prompt is asserted in rust-platform `tests/multi_repo_templates.rs`
+    /// (GitHub, Gitea; GitLab moved to the staged requirement-flow prompts).
     /// Regenerate with `UPDATE_SNAPSHOTS=1 cargo test -p web-platform`.
     #[test]
     fn single_repo_render_is_byte_identical_to_snapshot() {

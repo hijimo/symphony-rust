@@ -25,7 +25,7 @@ use crate::flow::approvals::{self, ApprovalRecords, ApprovalSource, InvalidGate}
 use crate::flow::merger::{self, MergeDecision};
 use crate::flow::{fingerprint, FlowApi, FlowIssue, IssueStateStore, LabelAction};
 use crate::models::{normalize_state, CancelReason, CodexEventUpdate, Issue, RetryKind};
-use crate::stage::{Stage, StageGroup, LABEL_BLOCKED, LABEL_FAILED};
+use crate::stage::{Stage, StageGroup, StageRun, LABEL_BLOCKED, LABEL_FAILED};
 
 /// Comment marker of Symphony's failure notice.
 pub const FAILED_MARKER: &str = "<!-- symphony:failed";
@@ -89,7 +89,8 @@ pub struct FlowContext {
 pub struct LaunchRequest {
     pub issue: AgentIssue,
     pub attempt: Option<u32>,
-    pub stage: Option<Stage>,
+    /// Requirement-flow stage of the run; `None` outside the flow.
+    pub run: Option<StageRun>,
     pub cancel: CancellationToken,
     pub events: mpsc::Sender<CodexEventUpdate>,
 }
@@ -114,7 +115,7 @@ pub struct Alert {
 #[derive(Debug)]
 pub(super) enum Admission {
     /// Start a harness run for this issue (state updated, e.g. Todo → In Progress).
-    Run(Box<Issue>, Option<Stage>),
+    Run(Box<Issue>, Option<StageRun>),
     /// Merging: run the merger (design §6), no harness.
     Merge(Box<FlowIssue>),
     /// Not dispatchable now; leave it alone until it changes.
@@ -268,7 +269,17 @@ impl Orchestrator {
             .map_err(|e| tracing::warn!(iid, error = %e, "progress fingerprint unavailable"))
             .ok();
         flow.store.update(&issue.id, |r| r.fingerprint = before);
-        Admission::Run(Box::new(admitted), Some(run_stage))
+        // Prompt variables of the run (design §5.3).
+        let group = run_stage.group().unwrap_or(StageGroup::Dev);
+        let rec = flow.store.update(&issue.id, |r| {
+            *r.runs.entry(group.as_str().to_string()).or_default() += 1;
+        });
+        let run = StageRun {
+            stage: run_stage,
+            run_index: rec.runs.get(group.as_str()).copied().unwrap_or(1),
+            failure_count: rec.failures(group),
+        };
+        Admission::Run(Box::new(admitted), Some(run))
     }
 
     /// Answering a blocked question in GitLab (design §3.1): a note by

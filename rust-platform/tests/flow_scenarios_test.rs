@@ -72,6 +72,8 @@ struct Launch {
     iid: u64,
     stage: Option<Stage>,
     attempt: Option<u32>,
+    run_index: u32,
+    failure_count: u32,
 }
 
 /// Runs without a script wait until they are cancelled.
@@ -113,8 +115,10 @@ impl RunLauncher for Script {
         let iid: u64 = req.issue.id.parse().unwrap();
         self.launches.lock().unwrap().push(Launch {
             iid,
-            stage: req.stage,
+            stage: req.run.map(|r| r.stage),
             attempt: req.attempt,
+            run_index: req.run.map_or(0, |r| r.run_index),
+            failure_count: req.run.map_or(0, |r| r.failure_count),
         });
         let step = self
             .steps
@@ -1022,6 +1026,48 @@ fn quick_continuations() -> FlowSettings {
 }
 
 /// Scenario 9: three runs in a row change nothing.
+/// Prompt variables (design §5.3): every run knows its stage, which run of
+/// the stage group it is and how many failures the group counted.
+#[tokio::test]
+async fn runs_carry_the_stage_run_index_and_failure_count() {
+    let api = Arc::new(MemoryFlowApi::default());
+    api.add_issue(95, "d", &["Todo"]);
+    api.add_issue(96, "d", &["doc:spec"]);
+    let h = start(api.clone(), quick_continuations(), 5);
+    h.script
+        .push(95, Step::ends(RunOutcome::Failed("refusal".into())));
+    h.script.push(
+        95,
+        Step::ends(RunOutcome::Finished).after(|api| api.post_note(95, "Task 1 done")),
+    );
+    h.until("third dev run", |h| h.script.launches_of(95) == 3)
+        .await;
+    h.until("spec run", |h| h.script.launches_of(96) == 1).await;
+    let runs: Vec<(Option<Stage>, u32, u32)> = h
+        .script
+        .launches()
+        .iter()
+        .filter(|l| l.iid == 95)
+        .map(|l| (l.stage, l.run_index, l.failure_count))
+        .collect();
+    assert_eq!(
+        runs,
+        vec![
+            (Some(Stage::InProgress), 1, 0),
+            (Some(Stage::InProgress), 2, 1),
+            (Some(Stage::InProgress), 3, 1),
+        ]
+    );
+    let spec = h
+        .script
+        .launches()
+        .into_iter()
+        .find(|l| l.iid == 96)
+        .unwrap();
+    assert_eq!((spec.stage, spec.run_index), (Some(Stage::Spec), 1));
+    assert_eq!(h.store.load("95").runs.get("dev"), Some(&3));
+}
+
 #[tokio::test]
 async fn three_runs_without_progress_count_one_failure() {
     let api = Arc::new(MemoryFlowApi::default());

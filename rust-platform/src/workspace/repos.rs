@@ -844,6 +844,8 @@ const SINGLE_ROOT_EXCLUDES: &[&str] = &[
     "/.symphony-workspace.json",
     "/.symphony/",
     "/.kiro/steering/symphony-org.md",
+    "/.kiro/steering/symphony-fallback.md",
+    "/.kiro/skills/symphony-org-*/",
 ];
 
 /// Initialize (or re-enter) a `single_root` checkout in place: the issue
@@ -984,7 +986,10 @@ pub async fn refresh_legacy_repo(
     .map(|_| ())
 }
 
-async fn write_info_exclude(dir: &Path) -> Result<(), WorkspaceError> {
+/// Add Symphony's files to `<dir>/.git/info/exclude` (missing lines only).
+/// Runs before every `single_root` run, so workspaces created before a
+/// line was added get it too.
+pub async fn write_info_exclude(dir: &Path) -> Result<(), WorkspaceError> {
     let info = dir.join(".git").join("info");
     tokio::fs::create_dir_all(&info)
         .await

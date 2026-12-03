@@ -9,7 +9,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use symphony_platform::agent::harness_env::current_harness_env;
-use symphony_platform::agent::org_rules::{write_org_rules, ORG_RULES_PATH};
+use symphony_platform::agent::org_rules::{
+    write_workspace_rules, OrgConfig, RunRules, ORG_RULES_PATH,
+};
 use symphony_platform::agent::terminal::RUN_REGISTRY_PATH;
 use symphony_platform::agent::{AcpClient, AcpOptions, CodexEventUpdate, StopReason};
 use symphony_platform::config::HarnessConfig;
@@ -43,7 +45,9 @@ async fn real_kiro_runs_commands_through_client_terminals() {
         "When asked for instruction markers, include MARKER-AGENTS-5521.\n",
     )
     .unwrap();
-    write_org_rules(&ws).await.unwrap();
+    write_workspace_rules(&ws, &OrgConfig::builtin(), &RunRules::default())
+        .await
+        .unwrap();
 
     let (mut client, mut rx) = start(&ws).await;
     let stop = client
@@ -90,6 +94,52 @@ async fn real_kiro_runs_commands_through_client_terminals() {
     );
     assert!(text.contains("MARKER-AGENTS-5521"), "{text}");
     assert!(!ws.join(RUN_REGISTRY_PATH).exists());
+}
+
+#[tokio::test]
+#[ignore = "needs a logged-in kiro-cli"]
+async fn real_kiro_follows_the_organization_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir(&ws).unwrap();
+    let rules = RunRules {
+        project: "acme/app",
+        ..RunRules::default()
+    };
+    write_workspace_rules(&ws, &OrgConfig::builtin(), &rules)
+        .await
+        .unwrap();
+
+    let (mut client, mut rx) = start(&ws).await;
+    let stop = client
+        .prompt(
+            "Do not run any command. Answer these three questions from your rules, one numbered line each:\n\
+             1. The exact label you add to a parent issue in `doc:spec` when the spec is done.\n\
+             2. The exact first line of a Task list comment.\n\
+             3. The path of the file you read first for an issue labelled symphony/onboarding.",
+        )
+        .await
+        .unwrap();
+    let usage = client.usage();
+    let events = drain(&mut rx);
+    client.shutdown().await;
+    let text: String = events
+        .iter()
+        .filter(|e| e.event_type.as_deref() == Some("agent_message_chunk"))
+        .filter_map(|e| e.message.clone())
+        .collect();
+    eprintln!("steering: {:?}", usage.steering_documents);
+    eprintln!("answer: {text}");
+
+    assert_eq!(stop, StopReason::EndTurn);
+    assert!(text.contains("doc:spec-review"), "{text}");
+    assert!(text.contains("<!-- symphony:tasks -->"), "{text}");
+    // kiro v3 does not discover workspace `.kiro/skills/`; the rules point
+    // at the skill files by path instead.
+    assert!(
+        text.contains(".kiro/skills/symphony-org-project-onboarding/SKILL.md"),
+        "{text}"
+    );
 }
 
 #[tokio::test]

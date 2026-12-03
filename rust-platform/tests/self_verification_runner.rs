@@ -872,3 +872,68 @@ async fn read_only_stage_discards_changes_and_writes_a_redacted_run_record() {
     assert!(output.contains("[已脱敏]"), "{output}");
     assert_eq!(run.discarded_changes, report.discarded_changes);
 }
+
+/// Design §3.3, §5.3, §7.1: a spec run of a repository without AGENTS.md
+/// gets the spec section of a staged WORKFLOW with its run variables, the
+/// Symphony/organization rules, the fallback rules, skills and templates;
+/// none of them shows up as a change, and the read-only discard keeps them.
+#[tokio::test]
+async fn staged_prompt_and_rules_reach_a_spec_run_without_agents_md() {
+    use symphony_platform::agent::org_rules::{FALLBACK_RULES_PATH, TEMPLATES_DIR};
+    use symphony_platform::stage::{Stage, StageRun};
+
+    let _g = ENV_LOCK.lock().await;
+    let e = env();
+    set_gitlab_env(&e.host);
+    make_remote(&e.host, "g/app", "dev", None);
+    let template = "COMMON {{ issue.identifier }}\n\
+        <!-- symphony:prompt stage=spec -->\n\
+        SPEC-SECTION stage={{ stage }} run={{ run_index }} cont={{ is_continuation }} failures={{ failure_count }}\n\
+        <!-- symphony:prompt stage=plan -->\nPLAN-SECTION\n\
+        <!-- symphony:prompt stage=dev -->\nDEV-SECTION\n";
+    let r = runner_with_template(
+        &e,
+        ServiceConfig {
+            tracker_project_slug: "g/app".into(),
+            verify_command: Some("make verify".into()),
+            workspace_single_repo: Some(
+                symphony_platform::config::service_config::SingleRepoSpec {
+                    slug: "g/app".into(),
+                    default_branch: "dev".into(),
+                },
+            ),
+            ..ServiceConfig::default()
+        },
+        "true",
+        template,
+    )
+    .with_stage_run(Some(StageRun {
+        stage: Stage::Spec,
+        run_index: 2,
+        failure_count: 1,
+    }));
+    let fake = Arc::new(Fake::default());
+    *fake.state_after.lock().unwrap() = "doc:spec-review".into();
+    r.run_attempt(issue("97", "doc:spec", None), None, fake)
+        .await
+        .unwrap();
+
+    let rec = record(&e);
+    let prompt = rec["prompt"].as_str().unwrap();
+    assert_eq!(
+        prompt,
+        "COMMON #97\nSPEC-SECTION stage=spec run=2 cont=true failures=1"
+    );
+    let cwd = PathBuf::from(rec["cwd"].as_str().unwrap());
+    let rules = std::fs::read_to_string(cwd.join(ORG_RULES_PATH)).unwrap();
+    assert!(rules.contains("Symphony safety rules"));
+    assert!(rules.contains("-R g/app") && rules.contains("本次阶段：spec"));
+    let fallback = std::fs::read_to_string(cwd.join(FALLBACK_RULES_PATH)).unwrap();
+    assert!(fallback.contains("`make verify`"), "{fallback}");
+    assert!(cwd
+        .join(".kiro/skills/symphony-org-project-onboarding/SKILL.md")
+        .is_file());
+    assert!(cwd.join(TEMPLATES_DIR).join("spec.md").is_file());
+    // Nothing Symphony wrote is a change of the repository.
+    assert_eq!(git(&cwd, &["status", "--porcelain"]), "");
+}

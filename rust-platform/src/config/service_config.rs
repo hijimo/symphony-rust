@@ -160,6 +160,9 @@ pub struct ServiceConfig {
     // -- validation --
     /// Deterministic validation gate (`validation.gate`, default off).
     pub validation_gate: bool,
+    /// Standard verification entry of the project (`verify.command`),
+    /// written into the fallback rules when a repository has no AGENTS.md.
+    pub verify_command: Option<String>,
 
     // -- hooks --
     pub hooks: HooksConfig,
@@ -202,6 +205,7 @@ impl Default for ServiceConfig {
             workspace_repos: Vec::new(),
             workspace_single_repo: None,
             validation_gate: false,
+            verify_command: None,
             hooks: HooksConfig::default(),
             max_concurrent_agents: 10,
             max_retry_backoff_ms: 300_000,
@@ -358,6 +362,11 @@ impl ServiceConfig {
 
         let validation = get_section(config, "validation");
         let validation_gate = matches!(validation.get("gate"), Some(YamlValue::Bool(true)));
+        // Project's standard verification entry for the fallback rules (design §7.1).
+        let verify_command = match get_section(config, "verify").get("command") {
+            Some(YamlValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            _ => None,
+        };
 
         // -- agent section --
         let agent = get_section(config, "agent");
@@ -417,6 +426,7 @@ impl ServiceConfig {
             workspace_repos,
             workspace_single_repo,
             validation_gate,
+            verify_command,
             hooks,
             max_concurrent_agents,
             max_retry_backoff_ms,
@@ -908,6 +918,20 @@ mod tests {
         assert!(!config.gate.enforce);
         assert_eq!(config.gate.fast_labels, vec!["hotfix"]);
         assert_eq!(config.gate.protected_paths, vec!["scripts/verify.sh"]);
+        assert_eq!(config.verify_command, None);
+    }
+
+    #[test]
+    fn test_verify_command_feeds_the_fallback_rules() {
+        let content = "---\ntracker:\n  kind: gitlab\n  api_key: k\n  project_slug: a/b\nverify:\n  command: \"make verify\"\n---\np\n";
+        let workflow = parse_workflow(content).unwrap();
+        let config = ServiceConfig::from_workflow(&workflow, Path::new("/tmp")).unwrap();
+        assert_eq!(config.verify_command.as_deref(), Some("make verify"));
+        let blank = content.replace("\"make verify\"", "\"  \"");
+        let config =
+            ServiceConfig::from_workflow(&parse_workflow(&blank).unwrap(), Path::new("/tmp"))
+                .unwrap();
+        assert_eq!(config.verify_command, None);
     }
 
     #[test]

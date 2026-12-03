@@ -301,6 +301,8 @@ pub struct AgentRunner {
     prompt_engine: Arc<PromptEngine>,
     event_tx: mpsc::Sender<CodexEventUpdate>,
     cancel_token: CancellationToken,
+    /// Requirement-flow stage of this run (design §5.3).
+    stage_run: Option<crate::stage::StageRun>,
 }
 
 impl AgentRunner {
@@ -319,12 +321,20 @@ impl AgentRunner {
             prompt_engine,
             event_tx,
             cancel_token,
+            stage_run: None,
         }
     }
 
     /// Inject the multi-repo remote API (tests use a fake).
     pub fn with_repo_api(mut self, api: Arc<dyn RepoApi>) -> Self {
         self.repo_api = Some(api);
+        self
+    }
+
+    /// Stage, run index and failure count of a requirement-flow run; they
+    /// select the stage prompt and fill its variables.
+    pub fn with_stage_run(mut self, run: Option<crate::stage::StageRun>) -> Self {
+        self.stage_run = run;
         self
     }
 
@@ -675,10 +685,30 @@ impl AgentRunner {
             )
             .await;
 
-        // 3. Organization rules, stage guards, then start the harness
-        // (design §5.1–§5.5).
-        if let Err(e) = org_rules::write_org_rules(&ws.path).await {
-            tracing::warn!(issue_id = %issue.id, error = %e, "failed to write organization rules");
+        // 3. Rules, stage guards, then start the harness (design §5.1–§5.5,
+        // §7.1): Symphony and organization rules, fallback repository rules
+        // while a writable repository has no AGENTS.md, skills, templates.
+        let stage = self
+            .stage_run
+            .map(|r| r.stage)
+            .or_else(|| crate::stage::Stage::parse(&issue.state));
+        let missing_agents = self
+            .repos_without_agents(&ws.path, layout, &checked, &repo_contexts, &stale_repos)
+            .await;
+        let rules = org_rules::RunRules {
+            project: &service_config.tracker_project_slug,
+            stage,
+            missing_agents: &missing_agents,
+            verify_command: service_config.verify_command.as_deref(),
+        };
+        let org = org_rules::OrgConfig::from_env();
+        if let Err(e) = org_rules::write_workspace_rules(&ws.path, &org, &rules).await {
+            tracing::warn!(issue_id = %issue.id, error = %e, "failed to write the harness rules");
+        }
+        if layout == WorkspaceLayout::SingleRoot {
+            if let Err(e) = crate::workspace::repos::write_info_exclude(&ws.path).await {
+                tracing::warn!(issue_id = %issue.id, error = %e, "failed to update .git/info/exclude");
+            }
         }
         let read_only = crate::stage::Stage::parse(&issue.state).is_some_and(|s| s.is_read_only());
         stage_guard::install_hooks(&checked, read_only).await;
@@ -937,6 +967,46 @@ impl AgentRunner {
                 tracing::warn!(issue_id = %issue.id, error = %e, "failed to read workpad for instruction-file notice")
             }
         }
+    }
+
+    /// Writable repositories whose default branch has no AGENTS.md, as
+    /// workspace-relative paths (`.` for single_root). Repositories whose
+    /// refresh failed this run are left out: their state is unknown.
+    async fn repos_without_agents(
+        &self,
+        workspace: &std::path::Path,
+        layout: WorkspaceLayout,
+        checked: &[post_run::CheckedRepo],
+        repos: &[RepoContext],
+        stale: &std::collections::BTreeSet<String>,
+    ) -> Vec<String> {
+        let mut missing = Vec::new();
+        match layout {
+            WorkspaceLayout::SingleRoot => {
+                if let Some(repo) = checked.first() {
+                    if repo_instructions::agents_md_missing(&repo.dir, &repo.default_branch).await {
+                        missing.push(".".to_string());
+                    }
+                }
+            }
+            WorkspaceLayout::MultiRepo => {
+                for r in repos
+                    .iter()
+                    .filter(|r| r.writable && !stale.contains(&r.alias))
+                {
+                    if repo_instructions::agents_md_missing(
+                        &workspace.join(&r.path),
+                        &r.default_branch,
+                    )
+                    .await
+                    {
+                        missing.push(r.path.clone());
+                    }
+                }
+            }
+            WorkspaceLayout::Legacy => {}
+        }
+        missing
     }
 
     /// AGENTS.md block for layouts where Codex cannot load it by itself
@@ -1202,6 +1272,12 @@ impl AgentRunner {
                     run_id: run_id.to_string(),
                     workspace_layout: layout.as_str().to_string(),
                     change_docs: change_docs.clone(),
+                    stage: self
+                        .stage_run
+                        .and_then(|r| r.prompt_key())
+                        .map(str::to_string),
+                    run_index: self.stage_run.map_or(1, |r| r.run_index),
+                    failure_count: self.stage_run.map_or(0, |r| r.failure_count),
                 },
             )
             .map_err(|e| AgentError::PromptRender(e.to_string()))?;

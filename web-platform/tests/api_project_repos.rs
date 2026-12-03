@@ -826,7 +826,7 @@ async fn spawned_worker_env_is_whitelisted() {
 
 /// P3 O2: the orchestrator gets the organization CODEX_HOME of the project.
 #[tokio::test]
-async fn spawned_worker_gets_the_org_codex_home() {
+async fn spawned_worker_gets_the_org_config_dir() {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
@@ -918,22 +918,23 @@ async fn spawned_worker_gets_the_org_codex_home() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     let dump = std::fs::read_to_string(&env_out).unwrap();
-    let home = app
-        .db_path
-        .parent()
-        .unwrap()
-        .join("org-config/homes")
-        .join(&sha);
+    // rust-platform reads the exported version and writes the rules into
+    // each workspace (design §7.1, §9.2); no CODEX_HOME any more.
+    let export = app.db_path.parent().unwrap().join("org-config").join(&sha);
     assert!(
         dump.lines()
-            .any(|l| l == format!("CODEX_HOME={}", home.display())),
+            .any(|l| l == format!("SYMPHONY_ORG_CONFIG_DIR={}", export.display())),
         "{dump}"
     );
     assert!(dump
         .lines()
         .any(|l| l == format!("SYMPHONY_ORG_CONFIG_SHA={sha}")));
+    assert!(
+        !dump.lines().any(|l| l.contains("org-config/homes")),
+        "{dump}"
+    );
     assert_eq!(
-        std::fs::read_to_string(home.join("AGENTS.md")).unwrap(),
+        std::fs::read_to_string(export.join("AGENTS.md")).unwrap(),
         "org rules\n"
     );
 

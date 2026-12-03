@@ -103,8 +103,8 @@ pub async fn current_heads(repos: &[CheckedRepo]) -> BTreeMap<String, String> {
     out
 }
 
-/// Instruction files Codex loads by itself in a single_root workspace.
-pub const INSTRUCTION_PATHS: [&str; 3] = ["AGENTS.md", "AGENTS.override.md", ".codex"];
+/// Instruction files the harness loads by itself in a single_root workspace.
+pub const INSTRUCTION_PATHS: [&str; 4] = ["AGENTS.md", "AGENTS.override.md", ".kiro", ".codex"];
 
 /// Heading of the workpad notice written when the branch changes
 /// instruction files (design §4.3, single-repo working-branch guard).
@@ -468,10 +468,18 @@ mod tests {
         std::fs::create_dir_all(ws.join(".codex")).unwrap();
         std::fs::write(ws.join(".codex/config.toml"), "x").unwrap();
         std::fs::write(ws.join("AGENTS.override.md"), "y").unwrap();
+        // The agent's own steering is reported; Symphony's excluded files are not.
+        std::fs::create_dir_all(ws.join(".kiro/steering")).unwrap();
+        std::fs::write(ws.join(".kiro/steering/mine.md"), "z").unwrap();
+        std::fs::write(ws.join(".kiro/steering/symphony-org.md"), "rules").unwrap();
+        crate::workspace::repos::write_info_exclude(&ws)
+            .await
+            .unwrap();
         assert_eq!(
             instruction_changes(&ws, "main").await.unwrap(),
             vec![
                 ".codex/config.toml".to_string(),
+                ".kiro/steering/mine.md".to_string(),
                 "AGENTS.md".to_string(),
                 "AGENTS.override.md".to_string()
             ]
