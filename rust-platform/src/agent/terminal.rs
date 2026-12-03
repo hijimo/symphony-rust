@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 
+use super::run_record::{tail, CommandRecord, OUTPUT_TAIL_BYTES};
 use crate::proxy::{proxy_command, proxy_command_with_env};
 
 /// Output kept per terminal when the agent does not set `outputByteLimit`.
@@ -302,6 +303,8 @@ pub struct TerminalManager {
     registry: Arc<RunRegistry>,
     terminals: Mutex<HashMap<String, Terminal>>,
     next_id: AtomicU64,
+    /// Finished commands, oldest first (run record, design §5.8).
+    history: Arc<Mutex<Vec<CommandRecord>>>,
 }
 
 fn param_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, TerminalError> {
@@ -338,6 +341,7 @@ impl TerminalManager {
             registry,
             terminals: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            history: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -437,6 +441,12 @@ impl TerminalManager {
         let timed_out = Arc::new(AtomicBool::new(false));
         let max_runtime = self.max_runtime;
         let to_flag = timed_out.clone();
+        let history = self.history.clone();
+        let output_for_record = output.clone();
+        let record_command = command.clone();
+        let record_cwd = cwd.display().to_string();
+        let started_at = chrono::Utc::now();
+        let started = std::time::Instant::now();
         tokio::spawn(async move {
             let status = tokio::select! {
                 s = child.wait() => s,
@@ -458,6 +468,23 @@ impl TerminalManager {
                     signal: None,
                 },
             };
+            let output_tail = {
+                let buf = output_for_record.lock().unwrap_or_else(|p| p.into_inner());
+                tail(&buf.text(), OUTPUT_TAIL_BYTES)
+            };
+            history
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(CommandRecord {
+                    command: record_command,
+                    cwd: record_cwd,
+                    started_at,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    exit_code: exit.exit_code,
+                    signal: exit.signal.clone(),
+                    timed_out: to_flag.load(Ordering::SeqCst),
+                    output_tail,
+                });
             let _ = exit_tx.send(Some(exit));
         });
 
@@ -560,6 +587,14 @@ impl TerminalManager {
         v
     }
 
+    /// Commands that finished so far, oldest first.
+    pub fn history(&self) -> Vec<CommandRecord> {
+        self.history
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     /// End every command of the session (cancel, shutdown, drop).
     pub fn kill_all(&self) {
         let drained: Vec<Terminal> = self.lock().drain().map(|(_, t)| t).collect();
@@ -609,6 +644,12 @@ mod tests {
         assert_eq!(out["truncated"], json!(false));
         assert_eq!(out["exitStatus"]["exitCode"], json!(3));
         assert_eq!(m.running(), 0);
+        let history = m.history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].command, "echo out; echo err >&2; exit 3");
+        assert_eq!(history[0].exit_code, Some(3));
+        assert!(history[0].output_tail.contains("err"));
+        assert!(!history[0].timed_out);
     }
 
     #[tokio::test]
@@ -669,6 +710,7 @@ mod tests {
         assert_eq!(exit["signal"], json!("SIGKILL"));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!group_alive(pgid), "background child must be gone too");
+        assert!(m.history()[0].timed_out);
         assert_eq!(
             m.timed_out(),
             vec![TimedOutCommand {

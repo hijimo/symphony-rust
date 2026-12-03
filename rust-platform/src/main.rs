@@ -158,6 +158,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // root, so directories of issues that are running elsewhere are kept.
     symphony_platform::agent::validation::cleanup_e2e_idle(&service_config.workspace_root);
 
+    // Run records are kept 30 days (design §5.8).
+    symphony_platform::agent::run_record::RunStore::new(&service_config.workspace_root)
+        .prune(symphony_platform::agent::run_record::RETENTION);
+
     // End harness and terminal process groups left by a crashed instance
     // before anything is dispatched (design §5.4).
     let reaped =
@@ -389,12 +393,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
 
         let cancel_for_server = cancel.clone();
+        let runs =
+            symphony_platform::agent::run_record::RunStore::new(&service_config.workspace_root);
         tokio::spawn(async move {
             let shutdown = async move {
                 cancel_for_server.cancelled().await;
             };
-            if let Err(e) =
-                server::start_http_server_with_shutdown(port, query_tx, event_tx, shutdown).await
+            if let Err(e) = server::start_http_server_with_shutdown(
+                port,
+                query_tx,
+                event_tx,
+                Some(Arc::new(runs)),
+                shutdown,
+            )
+            .await
             {
                 tracing::error!(error = %e, "HTTP server failed");
             }

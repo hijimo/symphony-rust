@@ -12,9 +12,11 @@ use super::{FlowApi, FlowError};
 pub const INTEGRATION_MARKER: &str = "<!-- symphony:integration branch=";
 
 /// Symphony's own notices; they are not progress of the agent.
-const SYMPHONY_NOTICES: [&str; 4] = [
+const SYMPHONY_NOTICES: [&str; 6] = [
     "<!-- symphony:failed",
     "<!-- symphony:illegal-transition",
+    "<!-- symphony:discarded",
+    "<!-- symphony:merge-check",
     super::approvals::APPROVAL_BLOCKED_MARKER,
     super::approvals::GATE_REVERTED_MARKER,
 ];

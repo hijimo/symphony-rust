@@ -40,6 +40,7 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// Time the harness gets to exit after `session/cancel` and stdin close.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const STDERR_TAIL_BYTES: usize = 8 * 1024;
+const LAST_MESSAGE_BYTES: usize = 4 * 1024;
 const MESSAGE_CHARS: usize = 200;
 const METHOD_NOT_FOUND: i64 = -32601;
 const SERVER_ERROR: i64 = -32000;
@@ -233,6 +234,10 @@ struct Shared {
     closing: AtomicBool,
     exited: AtomicBool,
     stderr_tail: Mutex<String>,
+    /// Activity events by kind (run record).
+    activity: Mutex<std::collections::BTreeMap<String, u64>>,
+    /// Agent text since the last tool call: its latest answer.
+    last_message: Mutex<String>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -314,6 +319,20 @@ impl Shared {
     }
 
     async fn emit(&self, kind: &str, message: Option<String>) {
+        *locked(&self.activity).entry(kind.to_string()).or_default() += 1;
+        match kind {
+            "agent_message_chunk" => {
+                if let Some(m) = &message {
+                    let mut last = locked(&self.last_message);
+                    last.push_str(m);
+                    if last.len() > LAST_MESSAGE_BYTES {
+                        *last = super::run_record::tail(&last, LAST_MESSAGE_BYTES);
+                    }
+                }
+            }
+            "tool_call" => locked(&self.last_message).clear(),
+            _ => {}
+        }
         let update = self.event(kind, message);
         let _ = self.events.send(update).await;
     }
@@ -617,6 +636,8 @@ impl AcpClient {
             closing: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             stderr_tail: Mutex::new(String::new()),
+            activity: Mutex::new(Default::default()),
+            last_message: Mutex::new(String::new()),
         });
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -814,6 +835,20 @@ impl AcpClient {
     /// Terminal commands ended by `max_tool_runtime_ms`.
     pub fn timed_out_commands(&self) -> Vec<TimedOutCommand> {
         self.shared.terminals.timed_out()
+    }
+
+    /// Terminal commands that finished, oldest first.
+    pub fn command_history(&self) -> Vec<super::run_record::CommandRecord> {
+        self.shared.terminals.history()
+    }
+
+    /// Activity events by kind and the agent's latest answer.
+    pub fn activity(&self) -> (std::collections::BTreeMap<String, u64>, Option<String>) {
+        let last = locked(&self.shared.last_message).clone();
+        (
+            locked(&self.shared.activity).clone(),
+            Some(last).filter(|m| !m.is_empty()),
+        )
     }
 }
 
@@ -1023,6 +1058,7 @@ mod tests {
             Some("Run Command: cargo test")
         );
         assert_eq!(events[4].message.as_deref(), Some("done"));
+        assert_eq!(client.activity().1.as_deref(), Some("done"));
         client.shutdown().await;
     }
 
@@ -1131,6 +1167,11 @@ mod tests {
         let kinds = kinds(&mut rx);
         assert!(kinds.contains(&"terminal/create".to_string()), "{kinds:?}");
         assert!(kinds.contains(&"terminal/exit".to_string()), "{kinds:?}");
+        let history = client.command_history();
+        assert_eq!(history.len(), 1);
+        assert!(history[0].output_tail.contains("hi-run-1"));
+        let (activity, _) = client.activity();
+        assert_eq!(activity.get("terminal/create"), Some(&1));
         client.shutdown().await;
     }
 

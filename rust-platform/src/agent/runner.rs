@@ -22,7 +22,8 @@ use crate::workspace::{
 };
 
 use super::acp_client::{AcpClient, AcpError, AcpOptions, StopReason};
-use super::{harness_env, org_rules, post_run, repo_instructions, validation};
+use super::run_record::{Redactor, RunRecord, RunStore};
+use super::{harness_env, org_rules, post_run, repo_instructions, stage_guard, validation};
 use crate::models::CodexEventUpdate;
 
 /// Errors from agent runner operations.
@@ -84,6 +85,8 @@ pub struct RunReport {
     /// Terminal commands ended by `agent.max_tool_runtime_ms`, in order.
     pub timed_out_commands: Vec<String>,
     pub credit_used: f64,
+    /// Local changes a read-only stage left and Symphony discarded.
+    pub discarded_changes: Vec<String>,
 }
 
 impl RunReport {
@@ -92,14 +95,24 @@ impl RunReport {
             outcome,
             timed_out_commands: Vec::new(),
             credit_used: 0.0,
+            discarded_changes: Vec::new(),
         }
     }
 }
 
 #[derive(Debug, Default)]
 struct RunExtras {
+    run_id: String,
     timed_out_commands: Vec<String>,
     credit_used: f64,
+    context_usage_percent: Option<f64>,
+    steering_documents: Vec<String>,
+    documents_outside: Vec<String>,
+    activity: std::collections::BTreeMap<String, u64>,
+    last_message: Option<String>,
+    commands: Vec<super::run_record::CommandRecord>,
+    discarded_changes: Vec<String>,
+    redactor: Redactor,
 }
 
 /// Build prompt repo contexts from config + marker state (design §6.1).
@@ -476,16 +489,51 @@ impl AgentRunner {
         state_refresher: Arc<dyn IssueStateRefresher>,
     ) -> RunReport {
         let mut extras = RunExtras::default();
+        let mut record = RunRecord {
+            issue_id: issue.id.clone(),
+            identifier: issue.identifier.clone(),
+            stage: crate::stage::Stage::parse(&issue.state).map(|s| s.label().to_string()),
+            attempt,
+            started_at: Some(chrono::Utc::now()),
+            ..RunRecord::default()
+        };
         let result = self
             .run_attempt_inner(issue, attempt, state_refresher, &mut extras)
             .await;
+        let outcome = match &result {
+            Ok(()) => RunOutcome::Finished,
+            Err(e) => e.outcome(),
+        };
+        let (kind, reason) = match &outcome {
+            RunOutcome::Finished => ("finished", None),
+            RunOutcome::Cancelled => ("cancelled", None),
+            RunOutcome::Failed(r) => ("failed", Some(r.clone())),
+            RunOutcome::Transient(r) => ("transient", Some(r.clone())),
+            RunOutcome::LoginLost(r) => ("login_lost", Some(r.clone())),
+        };
+        record.run_id = extras.run_id.clone();
+        record.ended_at = Some(chrono::Utc::now());
+        record.outcome = kind.to_string();
+        record.reason = reason;
+        record.credit_used = extras.credit_used;
+        record.context_usage_percent = extras.context_usage_percent;
+        record.steering_documents = std::mem::take(&mut extras.steering_documents);
+        record.documents_outside = std::mem::take(&mut extras.documents_outside);
+        record.activity = std::mem::take(&mut extras.activity);
+        record.last_message = extras.last_message.take();
+        record.commands = std::mem::take(&mut extras.commands);
+        record.discarded_changes = extras.discarded_changes.clone();
+        if !record.run_id.is_empty() {
+            let record = extras.redactor.redact_record(record);
+            if let Err(e) = RunStore::new(self.workspace_mgr.root()).write(&record) {
+                tracing::warn!(issue_id = %record.issue_id, error = %e, "failed to write the run record");
+            }
+        }
         RunReport {
-            outcome: match &result {
-                Ok(()) => RunOutcome::Finished,
-                Err(e) => e.outcome(),
-            },
+            outcome,
             timed_out_commands: extras.timed_out_commands,
             credit_used: extras.credit_used,
+            discarded_changes: extras.discarded_changes,
         }
     }
 
@@ -516,6 +564,7 @@ impl AgentRunner {
             attempt.unwrap_or(0),
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
         );
+        extras.run_id = run_id.clone();
         let service_instance_id = std::env::var("SYMPHONY_SERVICE_INSTANCE_ID")
             .unwrap_or_else(|_| format!("standalone-{}", std::process::id()));
         let mut specs = service_config.workspace_repos.clone();
@@ -626,15 +675,21 @@ impl AgentRunner {
             )
             .await;
 
-        // 3. Organization rules, then start the harness (design §5.1–§5.3).
+        // 3. Organization rules, stage guards, then start the harness
+        // (design §5.1–§5.5).
         if let Err(e) = org_rules::write_org_rules(&ws.path).await {
             tracing::warn!(issue_id = %issue.id, error = %e, "failed to write organization rules");
         }
-        let options = AcpOptions::new(
-            &service_config.harness,
-            &ws.path,
-            harness_env::current_harness_env(&env),
-        );
+        let read_only = crate::stage::Stage::parse(&issue.state).is_some_and(|s| s.is_read_only());
+        stage_guard::install_hooks(&checked, read_only).await;
+        let start_heads = if read_only {
+            stage_guard::heads(&checked).await
+        } else {
+            Vec::new()
+        };
+        let run_env = harness_env::current_harness_env(&env);
+        extras.redactor = Redactor::from_env(&run_env);
+        let options = AcpOptions::new(&service_config.harness, &ws.path, run_env);
         let mut client = match AcpClient::start(
             options,
             self.event_tx.clone(),
@@ -705,7 +760,20 @@ impl AgentRunner {
             .into_iter()
             .map(|c| c.command)
             .collect();
+        extras.context_usage_percent = usage.context_usage_percent;
+        extras.documents_outside = outside;
+        extras.steering_documents = usage.steering_documents;
+        extras.commands = client.command_history();
+        let (activity, last_message) = client.activity();
+        extras.activity = activity;
+        extras.last_message = last_message;
         drop(client);
+        if read_only {
+            extras.discarded_changes = stage_guard::discard_changes(&checked, &start_heads).await;
+            if !extras.discarded_changes.is_empty() {
+                tracing::warn!(issue_id = %issue.id, changes = ?extras.discarded_changes, "read-only stage left local changes; discarded");
+            }
+        }
         self.workspace_mgr.run_after_run(&ws.path).await;
         validation::remove_e2e_run(&root, &run_id);
 

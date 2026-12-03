@@ -36,6 +36,7 @@ struct Step {
     /// What "the agent" does on GitLab before the run ends.
     agent: Option<AgentAction>,
     timed_out: Vec<String>,
+    discarded: Vec<String>,
 }
 
 impl Step {
@@ -45,7 +46,12 @@ impl Step {
             hold: Duration::ZERO,
             agent: None,
             timed_out: Vec::new(),
+            discarded: Vec::new(),
         }
+    }
+    fn discarding(mut self, change: &str) -> Self {
+        self.discarded.push(change.to_string());
+        self
     }
     fn after(mut self, agent: impl Fn(&MemoryFlowApi) + Send + Sync + 'static) -> Self {
         self.agent = Some(Box::new(agent));
@@ -136,6 +142,7 @@ impl RunLauncher for Script {
                         outcome: step.outcome,
                         timed_out_commands: step.timed_out,
                         credit_used: 0.0,
+                        discarded_changes: step.discarded,
                     }
                 }
             }
@@ -1438,4 +1445,29 @@ async fn approvals_that_changed_block_the_merge() {
         .await;
     assert!(merged(&api, "acme/app").is_empty());
     assert!(has(&api.labels(309), "Merging"));
+}
+
+// ---------------------------------------------------------------------------
+// Read-only stages (design §5.5)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn discarded_changes_of_a_read_only_run_are_reported_on_the_issue() {
+    let api = Arc::new(MemoryFlowApi::default());
+    api.add_issue(95, "d", &["doc:spec"]);
+    let h = start(api.clone(), settings(), 5);
+    h.script.push(
+        95,
+        Step::ends(RunOutcome::Finished)
+            .discarding("primary: src/lib.rs")
+            .after(|api| api.edit_labels(95, &["doc:spec-review"], &["doc:spec"])),
+    );
+    h.until("comment", |h| {
+        h.api
+            .note_bodies(95)
+            .iter()
+            .any(|n| n.contains("<!-- symphony:discarded -->") && n.contains("src/lib.rs"))
+    })
+    .await;
+    assert_eq!(h.store.load("95").failures(stage::StageGroup::Spec), 0);
 }

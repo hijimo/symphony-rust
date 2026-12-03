@@ -14,7 +14,9 @@ pub mod org_rules;
 pub mod plan_check;
 pub mod post_run;
 pub mod repo_instructions;
+pub mod run_record;
 pub mod runner;
+pub mod stage_guard;
 pub mod terminal;
 pub mod validation;
 

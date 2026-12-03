@@ -789,3 +789,86 @@ async fn multi_repo_handoff_runs_plan_check_per_repository() {
         refresher.added.lock().unwrap()
     );
 }
+
+/// Design §5.5 and §5.8: a spec run cannot push, its local changes are
+/// discarded, and the run record keeps the commands without credentials.
+#[tokio::test]
+async fn read_only_stage_discards_changes_and_writes_a_redacted_run_record() {
+    use symphony_platform::agent::run_record::RunStore;
+    use symphony_platform::agent::RunOutcome;
+
+    let _g = ENV_LOCK.lock().await;
+    let e = env();
+    set_gitlab_env(&e.host);
+    make_remote(&e.host, "g/app", "dev", Some("APP\n"));
+    std::env::set_var("SYMPHONY_TEST_SECRET_TOKEN", "tok-very-secret-1");
+    let work = "echo changed > package.json\n\
+                git -c user.name=t -c user.email=t@e commit -qam scratch\n\
+                echo untracked > notes.txt\n\
+                echo \"secret $SYMPHONY_TEST_SECRET_TOKEN\"\n\
+                git push origin HEAD:refs/heads/spec-scratch 2>&1 || true\n";
+    let r = runner(
+        &e,
+        ServiceConfig {
+            workspace_single_repo: Some(
+                symphony_platform::config::service_config::SingleRepoSpec {
+                    slug: "g/app".into(),
+                    default_branch: "dev".into(),
+                },
+            ),
+            ..ServiceConfig::default()
+        },
+        work,
+    );
+    let fake = Arc::new(Fake::default());
+    *fake.state_after.lock().unwrap() = "doc:spec-review".into();
+    let report = r
+        .run_attempt_report(issue("96", "doc:spec", None), None, fake)
+        .await;
+    std::env::remove_var("SYMPHONY_TEST_SECRET_TOKEN");
+
+    assert_eq!(report.outcome, RunOutcome::Finished, "{report:?}");
+    assert!(
+        report
+            .discarded_changes
+            .iter()
+            .any(|c| c.starts_with("primary: commits after")),
+        "{:?}",
+        report.discarded_changes
+    );
+    assert!(report
+        .discarded_changes
+        .contains(&"primary: notes.txt".to_string()));
+    let cwd = PathBuf::from(record(&e)["cwd"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("package.json")).unwrap(),
+        "{}"
+    );
+    assert!(!cwd.join("notes.txt").exists());
+    assert_eq!(
+        git(
+            &e.host,
+            &[
+                "--git-dir",
+                e.host.join("g/app.git").to_str().unwrap(),
+                "branch",
+                "--list",
+                "spec-scratch"
+            ]
+        ),
+        "",
+        "the push was refused"
+    );
+
+    let runs = RunStore::new(&e.root).list("96", 10);
+    assert_eq!(runs.len(), 1);
+    let run = &runs[0];
+    assert_eq!(run.stage.as_deref(), Some("doc:spec"));
+    assert_eq!(run.outcome, "finished");
+    assert_eq!(run.commands.len(), 1);
+    let output = &run.commands[0].output_tail;
+    assert!(output.contains("read-only"), "{output}");
+    assert!(!output.contains("tok-very-secret-1"), "{output}");
+    assert!(output.contains("[已脱敏]"), "{output}");
+    assert_eq!(run.discarded_changes, report.discarded_changes);
+}

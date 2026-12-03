@@ -29,6 +29,8 @@ use crate::stage::{Stage, StageGroup, LABEL_BLOCKED, LABEL_FAILED};
 
 /// Comment marker of Symphony's failure notice.
 pub const FAILED_MARKER: &str = "<!-- symphony:failed";
+/// Comment marker of discarded local changes after a read-only run.
+pub const DISCARDED_MARKER: &str = "<!-- symphony:discarded -->";
 
 /// Tunables of the flow (design §5.2, §5.6).
 #[derive(Debug, Clone)]
@@ -815,6 +817,22 @@ impl Orchestrator {
         if entry.cancel_reason == Some(CancelReason::LoginLost) {
             release_claim(&mut self.state, issue_id);
             return;
+        }
+
+        if !report.discarded_changes.is_empty() {
+            if let Some(iid) = iid_of(issue_id) {
+                let list: Vec<String> = report
+                    .discarded_changes
+                    .iter()
+                    .map(|c| format!("- `{c}`"))
+                    .collect();
+                let body = format!(
+                    "{DISCARDED_MARKER}\n{} 阶段是只读的，Symphony 丢弃了这次运行留下的本地改动：\n{}",
+                    entry.stage.map_or("spec/plan", |s| s.label()),
+                    list.join("\n")
+                );
+                let _ = flow.api.comment(iid, &body).await;
+            }
         }
 
         // Counted failures of this run.
