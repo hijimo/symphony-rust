@@ -127,6 +127,8 @@ struct ApiMr {
 struct ApiCommit {
     id: String,
     #[serde(default)]
+    parent_ids: Vec<String>,
+    #[serde(default)]
     message: String,
 }
 
@@ -565,6 +567,7 @@ impl FlowApi for GitlabFlowApi {
             .map(|c| Commit {
                 sha: c.id,
                 message: c.message,
+                parents: c.parent_ids,
             })
             .collect())
     }
@@ -581,6 +584,26 @@ impl FlowApi for GitlabFlowApi {
             )
             .await?;
         Ok(paths(diffs))
+    }
+
+    async fn compare_files(
+        &self,
+        project: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<String>, FlowError> {
+        #[derive(Deserialize)]
+        struct Compare {
+            #[serde(default)]
+            diffs: Vec<ApiDiff>,
+        }
+        let c: Compare = self
+            .get(
+                &format!("/projects/{}/repository/compare", enc(project)),
+                &[("from", from), ("to", to), ("straight", "true")],
+            )
+            .await?;
+        Ok(paths(c.diffs))
     }
 
     async fn merge_request_files(&self, project: &str, iid: u64) -> Result<Vec<String>, FlowError> {

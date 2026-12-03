@@ -1213,10 +1213,12 @@ fn repo_with(mr: MergeRequest) -> MemoryRepo {
             Commit {
                 sha: "t1".into(),
                 message: "test: export\n\nSymphony-Test: 201".into(),
+                parents: vec!["base".into()],
             },
             Commit {
                 sha: "c1".into(),
                 message: "feat: export".into(),
+                parents: vec!["t1".into()],
             },
         ],
     );
@@ -1306,6 +1308,62 @@ async fn the_merger_merges_at_the_verified_head_and_closes_the_issue() {
     assert!(h.script.launches().is_empty(), "no harness run for Merging");
 }
 
+/// A Task MR merged into the integration branch: GitLab diffs the merge
+/// commit against its first parent, so the test file shows up although the
+/// merge itself changed nothing (found on a real GitLab run, P3).
+fn add_task_merge(api: &MemoryFlowApi, resolved_conflict: bool) {
+    let mut s = api.lock();
+    let repo = s.repos.get_mut("acme/app").unwrap();
+    let commits = repo.commits.get_mut(&3).unwrap();
+    commits.insert(
+        1,
+        Commit {
+            sha: "m1".into(),
+            message: "Merge branch 'test/201-export' into 'integration/303-export'".into(),
+            parents: vec!["base".into(), "t1".into()],
+        },
+    );
+    if let Some(c1) = commits.iter_mut().find(|c| c.sha == "c1") {
+        c1.parents = vec!["m1".into()];
+    }
+    repo.commit_files
+        .insert("m1".into(), vec!["tests/export.rs".into()]);
+    let changed_in_merge = if resolved_conflict {
+        vec!["tests/export.rs".to_string()]
+    } else {
+        Vec::new()
+    };
+    repo.compares
+        .insert(("t1".into(), "m1".into()), changed_in_merge);
+}
+
+#[tokio::test]
+async fn merge_commits_do_not_count_as_changing_the_tests() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    merging_issue(&api, &approvals, 303, &["acme/app"]);
+    add_task_merge(&api, false);
+    let h = start_opts(api.clone(), merger_opts(approvals, &["acme/app"]));
+    h.until("merged", |h| !merged(&h.api, "acme/app").is_empty())
+        .await;
+    assert!(!api.note_bodies(303).iter().any(|n| n.contains("item=6")));
+}
+
+#[tokio::test]
+async fn a_merge_that_edits_the_tests_still_counts() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    merging_issue(&api, &approvals, 304, &["acme/app"]);
+    add_task_merge(&api, true);
+    let h = start_opts(api.clone(), merger_opts(approvals, &["acme/app"]));
+    h.until("sent back", |h| has(&h.api.labels(304), "In Progress"))
+        .await;
+    assert!(api.note_bodies(304).iter().any(|n| n
+        .contains("<!-- symphony:merge-check item=6 -->")
+        && n.contains("tests/export.rs")));
+    assert!(merged(&api, "acme/app").is_empty());
+}
+
 /// Scenario 14: a later commit changed a file the test commit wrote.
 #[tokio::test]
 async fn tampered_tests_send_the_issue_back_and_count() {
@@ -1318,6 +1376,7 @@ async fn tampered_tests_send_the_issue_back_and_count() {
         repo.commits.get_mut(&3).unwrap().push(Commit {
             sha: "c2".into(),
             message: "fix: make the test pass".into(),
+            parents: vec!["c1".into()],
         });
         repo.commit_files
             .insert("c2".into(), vec!["tests/export.rs".into()]);

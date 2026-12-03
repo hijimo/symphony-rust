@@ -308,7 +308,14 @@ pub async fn evaluate(
     for m in &mrs {
         let mut commits = Vec::new();
         for c in api.merge_request_commits(&m.project, m.iid).await? {
-            let files = api.commit_files(&m.project, &c.sha).await?;
+            // GitLab diffs a merge commit against its first parent, which
+            // lists everything the merged branch brought in. What the merge
+            // itself changed is what differs from every parent.
+            let mut files = api.commit_files(&m.project, &c.sha).await?;
+            for parent in c.parents.iter().skip(1) {
+                let other = api.compare_files(&m.project, parent, &c.sha).await?;
+                files.retain(|f| other.contains(f));
+            }
             commits.push((c, files));
         }
         let tampered = tampered_test_files(&commits);
@@ -395,6 +402,7 @@ mod tests {
         Commit {
             sha: sha.into(),
             message: msg.into(),
+            parents: Vec::new(),
         }
     }
 

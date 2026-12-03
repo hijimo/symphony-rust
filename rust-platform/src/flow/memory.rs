@@ -31,6 +31,8 @@ pub struct MemoryRepo {
     pub mr_files: HashMap<u64, Vec<String>>,
     /// MR iid -> commits of the default branch it lacks
     pub behind: HashMap<u64, u32>,
+    /// (from, to) -> paths that differ between the two commits
+    pub compares: HashMap<(String, String), Vec<String>>,
     pub merged: Vec<(u64, String)>,
     /// Merge of these MR iids fails.
     pub fail_merge: Vec<u64>,
@@ -401,6 +403,20 @@ impl FlowApi for MemoryFlowApi {
             .repos
             .get(project)
             .and_then(|r| r.commit_files.get(sha).cloned())
+            .unwrap_or_default())
+    }
+
+    async fn compare_files(
+        &self,
+        project: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<String>, FlowError> {
+        Ok(self
+            .call("compare_files")?
+            .repos
+            .get(project)
+            .and_then(|r| r.compares.get(&(from.to_string(), to.to_string())).cloned())
             .unwrap_or_default())
     }
 

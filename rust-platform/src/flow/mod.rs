@@ -150,6 +150,8 @@ pub struct MergeRequest {
 pub struct Commit {
     pub sha: String,
     pub message: String,
+    /// Parent SHAs; more than one for a merge commit.
+    pub parents: Vec<String>,
 }
 
 /// GitLab operations of the requirement flow. Issue methods act on the
@@ -202,8 +204,16 @@ pub trait FlowApi: Send + Sync {
         project: &str,
         iid: u64,
     ) -> Result<Vec<Commit>, FlowError>;
-    /// Paths changed by one commit (old and new paths).
+    /// Paths changed by one commit (old and new paths). For a merge commit
+    /// GitLab diffs against the first parent.
     async fn commit_files(&self, project: &str, sha: &str) -> Result<Vec<String>, FlowError>;
+    /// Paths that differ between two commits (old and new paths).
+    async fn compare_files(
+        &self,
+        project: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<String>, FlowError>;
     /// Paths changed by a merge request (old and new paths).
     async fn merge_request_files(&self, project: &str, iid: u64) -> Result<Vec<String>, FlowError>;
     /// Merge exactly `sha`; GitLab refuses when the head moved.

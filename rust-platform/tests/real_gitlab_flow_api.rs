@@ -205,6 +205,37 @@ async fn real_open_merge_request_with_pipeline() {
     assert_eq!(commits.last().unwrap().sha, mr.sha);
 }
 
+/// The P3 end-to-end run produced MR !12 (integration branch -> main) whose
+/// Task MRs were merged with merge commits. GitLab's commit diff of such a
+/// merge lists the test file the merged branch brought in; only what the
+/// merge changed relative to every parent counts for item 6.
+#[tokio::test]
+#[ignore = "needs GITLAB_TOKEN and the internal GitLab"]
+async fn real_task_merges_into_the_integration_branch_are_not_test_edits() {
+    use symphony_platform::flow::merger::tampered_test_files;
+    let api = api(E2E);
+    let commits = api.merge_request_commits(E2E, 12).await.unwrap();
+    assert!(commits.iter().any(|c| c.parents.len() == 2), "{commits:?}");
+    let mut naive = Vec::new();
+    let mut exact = Vec::new();
+    for c in commits {
+        let files = api.commit_files(E2E, &c.sha).await.unwrap();
+        let mut own = files.clone();
+        for p in c.parents.iter().skip(1) {
+            let other = api.compare_files(E2E, p, &c.sha).await.unwrap();
+            own.retain(|f| other.contains(f));
+        }
+        naive.push((c.clone(), files));
+        exact.push((c, own));
+    }
+    assert_eq!(
+        tampered_test_files(&naive),
+        vec!["tests/test_music_text.py"],
+        "first-parent diffs alone blame the merge"
+    );
+    assert!(tampered_test_files(&exact).is_empty());
+}
+
 fn write_project() -> String {
     dotenvy::dotenv().ok();
     std::env::var("SYMPHONY_FLOW_WRITE_PROJECT")
