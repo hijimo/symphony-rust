@@ -13,7 +13,11 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use symphony_platform::agent::{RunOutcome, RunReport};
-use symphony_platform::flow::{IssueStateStore, MemoryFlowApi};
+use symphony_platform::flow::approvals::{
+    ApprovalRecords, ApprovalSource, MemoryApprovalSource, OpenApprovalSource,
+};
+use symphony_platform::flow::memory::MemoryRepo;
+use symphony_platform::flow::{ChildTask, IssueStateStore, MemoryFlowApi, ProtectedBranch};
 use symphony_platform::models::OrchestratorEvent;
 use symphony_platform::orchestrator::scheduler::DispatchConfig;
 use symphony_platform::orchestrator::{
@@ -162,8 +166,36 @@ fn settings() -> FlowSettings {
     }
 }
 
+struct Opts {
+    settings: FlowSettings,
+    max_agents: usize,
+    stall_timeout_ms: i64,
+    approvals: Arc<dyn ApprovalSource>,
+    repos: Vec<String>,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            settings: settings(),
+            max_agents: 5,
+            stall_timeout_ms: 300_000,
+            // Gate checks have their own tests.
+            approvals: Arc::new(OpenApprovalSource),
+            repos: Vec::new(),
+        }
+    }
+}
+
 fn start(api: Arc<MemoryFlowApi>, settings: FlowSettings, max_agents: usize) -> Harness {
-    start_with(api, settings, max_agents, 300_000)
+    start_opts(
+        api,
+        Opts {
+            settings,
+            max_agents,
+            ..Opts::default()
+        },
+    )
 }
 
 fn start_with(
@@ -172,6 +204,25 @@ fn start_with(
     max_agents: usize,
     stall_timeout_ms: i64,
 ) -> Harness {
+    start_opts(
+        api,
+        Opts {
+            settings,
+            max_agents,
+            stall_timeout_ms,
+            ..Opts::default()
+        },
+    )
+}
+
+fn start_opts(api: Arc<MemoryFlowApi>, opts: Opts) -> Harness {
+    let Opts {
+        settings,
+        max_agents,
+        stall_timeout_ms,
+        approvals,
+        repos,
+    } = opts;
     let cancel = CancellationToken::new();
     let config = DispatchConfig {
         active_states: stage::dispatch_labels(),
@@ -187,7 +238,10 @@ fn start_with(
     o.set_tracker(api.clone());
     o.set_flow(Arc::new(FlowContext {
         api: api.clone(),
+        approvals,
         store: store.clone(),
+        project: "acme/app".to_string(),
+        repos,
         settings,
     }));
     o.set_launcher(script.clone());
@@ -540,4 +594,413 @@ async fn a_successful_login_check_resumes_dispatch() {
     h.until("resumed and dispatched", |h| h.script.launches_of(53) == 2)
         .await;
     assert!(h.state().await.dispatch_paused.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Post-run label check and changes during a run (design §3.2, scenarios 8,
+// 10, 11)
+// ---------------------------------------------------------------------------
+
+/// Scenario 11: the spec agent jumps straight to Todo.
+#[tokio::test]
+async fn an_illegal_stage_change_by_the_agent_is_rolled_back_and_counted() {
+    let api = Arc::new(MemoryFlowApi::default());
+    api.add_issue(60, "d", &["doc:spec"]);
+    let h = start(api.clone(), settings(), 5);
+    h.script.push(
+        60,
+        Step::ends(RunOutcome::Finished).after(|api| {
+            api.edit_labels(60, &["Todo"], &["doc:spec"]);
+        }),
+    );
+    h.until("rolled back", |h| {
+        h.store.load("60").failures(stage::StageGroup::Spec) == 1
+    })
+    .await;
+    let labels = api.labels(60);
+    assert!(
+        has(&labels, "doc:spec") && !has(&labels, "Todo"),
+        "{labels:?}"
+    );
+    let notes = api.note_bodies(60);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("<!-- symphony:illegal-transition") && n.contains("Todo")),
+        "{notes:?}"
+    );
+    // The spec stage runs again (failure retry).
+    h.until("spec runs again", |h| h.script.launches_of(60) == 2)
+        .await;
+    assert_eq!(h.script.launches()[1].stage, Some(Stage::Spec));
+}
+
+#[tokio::test]
+async fn allowed_hand_offs_and_changes_by_people_are_kept() {
+    let api = Arc::new(MemoryFlowApi::default());
+    api.add_issue(61, "d", &["doc:spec"]);
+    api.add_issue(62, "d", &["doc:plan"]);
+    let h = start(api.clone(), settings(), 5);
+    // The agent hands the spec to review: allowed.
+    h.script.push(
+        61,
+        Step::ends(RunOutcome::Finished).after(|api| {
+            api.edit_labels(61, &["doc:spec-review"], &["doc:spec"]);
+        }),
+    );
+    // A person moves the plan issue back to spec during the run.
+    h.script.push(
+        62,
+        Step::ends(RunOutcome::Finished).after(|api| {
+            api.act_as("alice", |api| {
+                api.edit_labels(62, &["doc:spec"], &["doc:plan"])
+            });
+        }),
+    );
+    h.until("both finished", |h| {
+        h.script.outcomes.lock().unwrap().len() == 2
+    })
+    .await;
+    h.idle().await;
+    assert!(has(&api.labels(61), "doc:spec-review"));
+    assert!(has(&api.labels(62), "doc:spec"));
+    assert_eq!(h.store.load("61").failures(stage::StageGroup::Spec), 0);
+    assert_eq!(h.store.load("62").failures(stage::StageGroup::Plan), 0);
+    for iid in [61, 62] {
+        assert!(!api
+            .note_bodies(iid)
+            .iter()
+            .any(|n| n.contains("illegal-transition")));
+    }
+}
+
+/// Scenario 10: closed, moved out of the stage, or blocked while running.
+#[tokio::test]
+async fn changes_during_a_run_cancel_it_within_one_poll_without_counting() {
+    let api = Arc::new(MemoryFlowApi::default());
+    for iid in [63, 64, 65] {
+        api.add_issue(iid, "d", &["In Progress"]);
+    }
+    let h = start(api.clone(), settings(), 5);
+    h.until("three running", |h| h.script.launches().len() == 3)
+        .await;
+    api.act_as("alice", |api| {
+        api.lock().issues.get_mut(&63).unwrap().closed = true;
+        api.edit_labels(64, &["doc:plan-review"], &["In Progress"]);
+        api.edit_labels(65, &[LABEL_BLOCKED], &[]);
+    });
+    h.tick().await;
+    h.until("all cancelled", |h| {
+        h.script
+            .outcomes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, o)| *o == RunOutcome::Cancelled)
+            .count()
+            == 3
+    })
+    .await;
+    h.idle().await;
+    let state = h.state().await;
+    assert!(state.running.is_empty(), "{:?}", state.running);
+    assert!(state.retrying.is_empty(), "{:?}", state.retrying);
+    for iid in ["63", "64", "65"] {
+        assert_eq!(h.store.load(iid).failures(stage::StageGroup::Dev), 0);
+    }
+    assert!(
+        has(&api.labels(64), "doc:plan-review"),
+        "kept the person's change"
+    );
+}
+
+/// Scenario 8: GitLab returns 5xx.
+#[tokio::test]
+async fn gitlab_errors_skip_the_poll_and_leave_running_work_alone() {
+    let api = Arc::new(MemoryFlowApi::default());
+    api.add_issue(66, "d", &["In Progress"]);
+    let h = start(api.clone(), settings(), 5);
+    h.until("running", |h| h.script.launches_of(66) == 1).await;
+    api.add_issue(67, "d", &["doc:spec"]);
+    api.lock().fail_next = 1_000;
+    h.tick().await;
+    h.tick().await;
+    h.idle().await;
+    let state = h.state().await;
+    assert_eq!(state.running.len(), 1, "running work is untouched");
+    assert_eq!(h.script.launches_of(67), 0);
+    assert!(h.script.outcomes.lock().unwrap().is_empty());
+    api.lock().fail_next = 0;
+    h.tick().await;
+    h.until("dispatch after recovery", |h| h.script.launches_of(67) == 1)
+        .await;
+    assert_eq!(h.store.load("66").failures(stage::StageGroup::Dev), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Gates (design §3.4, §6.1, scenarios 12 and 13)
+// ---------------------------------------------------------------------------
+
+const INTENT: &str = "## 目标\n导出报表\n## 验收标准\n- [ ] 可以导出 CSV\n";
+const SPEC: &str = "<!-- symphony:spec -->\n## 方案\n异步导出\n";
+const TASKS: &str = "<!-- symphony:tasks -->\n1. #71 导出接口\n";
+
+/// Issue with an intent, a spec comment, a Task list and one child Task,
+/// all approved.
+fn approved_issue(api: &MemoryFlowApi, approvals: &MemoryApprovalSource, iid: u64, stage: &str) {
+    api.add_issue(iid, INTENT, &[stage]);
+    api.post_note(iid, SPEC);
+    api.post_note(iid, TASKS);
+    let child = ChildTask {
+        iid: iid + 100,
+        title: "导出接口".into(),
+        closed: false,
+    };
+    api.lock().children.insert(iid, vec![child.clone()]);
+    approvals.approve(iid, stage::Gate::G1, INTENT);
+    approvals.approve(iid, stage::Gate::G2, SPEC);
+    approvals.approve(
+        iid,
+        stage::Gate::G3,
+        &symphony_platform::flow::approvals::g3_anchor(TASKS, &[child]),
+    );
+}
+
+fn gated(approvals: Arc<MemoryApprovalSource>) -> Opts {
+    Opts {
+        approvals,
+        ..Opts::default()
+    }
+}
+
+#[tokio::test]
+async fn approved_issues_are_dispatched_and_ticking_criteria_keeps_the_approval() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    approved_issue(&api, &approvals, 70, "Todo");
+    // Ticking an acceptance criterion does not change the anchor.
+    api.lock().issues.get_mut(&70).unwrap().description = INTENT.replace("[ ]", "[x]");
+    let h = start_opts(api.clone(), gated(approvals));
+    h.until("dispatch", |h| h.script.launches_of(70) == 1).await;
+}
+
+/// Scenario 12: someone adds Todo by hand, there is no G3 approval.
+#[tokio::test]
+async fn todo_without_g3_is_blocked_and_reported() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    api.add_issue(72, INTENT, &["Todo"]);
+    approvals.approve(72, stage::Gate::G1, INTENT);
+    let h = start_opts(api.clone(), gated(approvals));
+    h.until("blocked", |h| has(&h.api.labels(72), LABEL_BLOCKED))
+        .await;
+    h.idle().await;
+    assert_eq!(h.script.launches_of(72), 0);
+    let labels = api.labels(72);
+    assert!(has(&labels, "Todo"), "not rolled back: {labels:?}");
+    let notes = api.note_bodies(72);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("<!-- symphony:approval-blocked gates=G2,G3 -->")),
+        "{notes:?}"
+    );
+    let alerts = h.state().await.alerts;
+    assert!(alerts
+        .iter()
+        .any(|a| a.issue_id == "72" && a.kind == "approval_mismatch"));
+}
+
+/// Scenario 13: the intent was edited after G3.
+#[tokio::test]
+async fn intent_changed_after_g3_blocks_development_without_rollback() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    approved_issue(&api, &approvals, 73, "In Progress");
+    api.lock().issues.get_mut(&73).unwrap().description =
+        format!("{INTENT}\n## 新增\n顺便做 PDF\n");
+    let h = start_opts(api.clone(), gated(approvals.clone()));
+    h.until("blocked", |h| has(&h.api.labels(73), LABEL_BLOCKED))
+        .await;
+    assert_eq!(h.script.launches_of(73), 0);
+    assert!(has(&api.labels(73), "In Progress"));
+    assert!(approvals.invalidations.lock().unwrap().is_empty());
+    assert!(api
+        .note_bodies(73)
+        .iter()
+        .any(|n| n.contains("gates=G1 -->") && n.contains("审批后内容被修改")));
+}
+
+#[tokio::test]
+async fn a_lapsed_gate_before_spec_or_plan_sends_the_issue_back_to_review() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    // Spec dispatch, intent edited after G1.
+    api.add_issue(74, INTENT, &["doc:spec"]);
+    approvals.approve(74, stage::Gate::G1, "old intent");
+    // Plan dispatch, spec comment edited after G2.
+    api.add_issue(75, INTENT, &["doc:plan"]);
+    api.post_note(75, &format!("{SPEC}\n改成同步导出"));
+    approvals.approve(75, stage::Gate::G1, INTENT);
+    approvals.approve(75, stage::Gate::G2, SPEC);
+    let h = start_opts(api.clone(), gated(approvals.clone()));
+    h.until("both sent back", |h| {
+        has(&h.api.labels(74), "doc:intent-review") && has(&h.api.labels(75), "doc:spec-review")
+    })
+    .await;
+    assert!(!has(&api.labels(74), "doc:spec"));
+    assert!(!has(&api.labels(75), "doc:plan"));
+    assert!(h.script.launches().is_empty());
+    let inv = approvals.invalidations.lock().unwrap().clone();
+    assert!(inv.contains(&(74, stage::Gate::G1)) && inv.contains(&(75, stage::Gate::G2)));
+    assert!(api
+        .note_bodies(75)
+        .iter()
+        .any(|n| n.contains("<!-- symphony:gate-reverted gate=G2 -->")));
+}
+
+#[tokio::test]
+async fn a_fast_track_label_counts_only_when_a_g3_approver_added_it() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    let mut records = ApprovalRecords {
+        track: "full".into(),
+        ..ApprovalRecords::default()
+    };
+    records.approvers.insert("G3".into(), vec!["alice".into()]);
+    for iid in [76, 77] {
+        approvals.set(iid, records.clone());
+        api.add_issue(iid, INTENT, &["Todo"]);
+    }
+    api.act_as("alice", |api| api.edit_labels(76, &["hotfix"], &[]));
+    // The token's account (the agent) cannot fast-track.
+    api.edit_labels(77, &["hotfix"], &[]);
+    let mut opts = gated(approvals);
+    opts.settings.fast_labels = vec!["hotfix".into()];
+    let h = start_opts(api.clone(), opts);
+    h.until("76 dispatched, 77 blocked", |h| {
+        h.script.launches_of(76) == 1 && has(&h.api.labels(77), LABEL_BLOCKED)
+    })
+    .await;
+    assert_eq!(h.script.launches_of(77), 0);
+}
+
+#[tokio::test]
+async fn new_approvals_reset_the_failure_budget() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    approved_issue(&api, &approvals, 78, "In Progress");
+    let h = start_opts(api.clone(), gated(approvals.clone()));
+    for _ in 0..2 {
+        h.script
+            .push(78, Step::ends(RunOutcome::Failed("boom".into())));
+    }
+    h.until("third run", |h| h.script.launches_of(78) == 3)
+        .await;
+    assert_eq!(h.store.load("78").failures(stage::StageGroup::Dev), 2);
+    // The intent changes, the approver accepts the change: new G1 hash.
+    let new_intent = format!("{INTENT}- [ ] 支持 PDF\n");
+    api.lock().issues.get_mut(&78).unwrap().description = new_intent.clone();
+    approvals.approve(78, stage::Gate::G1, &new_intent);
+    // End the waiting run so the next admission sees the new approvals.
+    api.act_as("alice", |api| api.edit_labels(78, &[LABEL_BLOCKED], &[]));
+    h.tick().await;
+    h.idle().await;
+    api.act_as("alice", |api| api.edit_labels(78, &[], &[LABEL_BLOCKED]));
+    h.tick().await;
+    h.until("dispatched after re-approval", |h| {
+        h.script.launches_of(78) == 4
+    })
+    .await;
+    assert_eq!(h.store.load("78").failures(stage::StageGroup::Dev), 0);
+    assert!(!has(&api.labels(78), LABEL_FAILED));
+}
+
+#[tokio::test]
+async fn development_waits_for_a_protected_default_branch() {
+    let api = Arc::new(MemoryFlowApi::default());
+    api.add_repo(
+        "acme/app",
+        MemoryRepo {
+            default_branch: "main".into(),
+            protected: None,
+            ..MemoryRepo::default()
+        },
+    );
+    api.add_issue(79, "d", &["In Progress"]);
+    api.add_issue(80, "d", &["doc:spec"]);
+    let mut opts = Opts {
+        repos: vec!["acme/app".into()],
+        ..Opts::default()
+    };
+    opts.settings.protection_check_ttl = Duration::ZERO;
+    let h = start_opts(api.clone(), opts);
+    h.until("spec dispatched", |h| h.script.launches_of(80) == 1)
+        .await;
+    h.idle().await;
+    assert_eq!(h.script.launches_of(79), 0, "development needs protection");
+    let alerts = h.state().await.alerts;
+    assert!(
+        alerts.iter().any(|a| a.kind == "branch_protection"),
+        "{alerts:?}"
+    );
+    api.lock().repos.get_mut("acme/app").unwrap().protected = Some(ProtectedBranch {
+        push_access_levels: vec![40],
+    });
+    h.tick().await;
+    h.until("development dispatched", |h| h.script.launches_of(79) == 1)
+        .await;
+    assert!(!h
+        .state()
+        .await
+        .alerts
+        .iter()
+        .any(|a| a.kind == "branch_protection"));
+}
+
+#[tokio::test]
+async fn unreadable_approvals_hold_dispatch() {
+    struct Down;
+    #[async_trait]
+    impl ApprovalSource for Down {
+        async fn records(
+            &self,
+            _: &str,
+            _: u64,
+        ) -> Result<ApprovalRecords, symphony_platform::flow::approvals::ApprovalError> {
+            Err(
+                symphony_platform::flow::approvals::ApprovalError::Unavailable(
+                    "connection refused".into(),
+                ),
+            )
+        }
+        async fn invalidate(
+            &self,
+            _: &str,
+            _: u64,
+            _: stage::Gate,
+            _: &str,
+        ) -> Result<(), symphony_platform::flow::approvals::ApprovalError> {
+            Ok(())
+        }
+    }
+    let api = Arc::new(MemoryFlowApi::default());
+    api.add_issue(81, "d", &["doc:spec"]);
+    let h = start_opts(
+        api.clone(),
+        Opts {
+            approvals: Arc::new(Down),
+            ..Opts::default()
+        },
+    );
+    h.tick().await;
+    h.idle().await;
+    assert_eq!(h.script.launches_of(81), 0);
+    assert!(has(&api.labels(81), "doc:spec"));
+    assert!(h
+        .state()
+        .await
+        .alerts
+        .iter()
+        .any(|a| a.kind == "approvals_unavailable"));
 }

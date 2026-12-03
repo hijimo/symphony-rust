@@ -9,7 +9,12 @@
 const DROPPED_PREFIXES: &[&str] = &["KIRO_", "CODEX_", "Q_"];
 
 /// Exact names never passed to the harness.
-const DROPPED_NAMES: &[&str] = &["SYMPHONY_ORG_CONFIG_SHA", "RUST_LOG"];
+const DROPPED_NAMES: &[&str] = &[
+    "SYMPHONY_ORG_CONFIG_SHA",
+    "RUST_LOG",
+    // web-platform's internal API token (approval records).
+    "SYMPHONY_INTERNAL_TOKEN",
+];
 
 fn is_dropped(name: &str) -> bool {
     DROPPED_NAMES.contains(&name) || DROPPED_PREFIXES.iter().any(|p| name.starts_with(p))
@@ -58,6 +63,7 @@ mod tests {
                 ("KIRO_GATEWAY_API_KEY", "secret"),
                 ("CODEX_HOME", "/h/.codex"),
                 ("SYMPHONY_ORG_CONFIG_SHA", "abc"),
+                ("SYMPHONY_INTERNAL_TOKEN", "svc"),
                 ("GITLAB_TOKEN", "t"),
             ]),
             &[],

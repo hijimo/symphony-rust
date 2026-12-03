@@ -443,17 +443,66 @@ fn build_flow_context(
         &service_config.tracker_api_key,
         &service_config.tracker_project_slug,
     )?;
+    use symphony_platform::flow::approvals::{
+        ApprovalSource, HttpApprovalSource, MissingApprovalSource, OpenApprovalSource,
+    };
     let harness = &service_config.harness;
+    let approvals: Arc<dyn ApprovalSource> = if !service_config.gate.enforce {
+        Arc::new(OpenApprovalSource)
+    } else {
+        match (
+            std::env::var("SYMPHONY_WEB_URL")
+                .ok()
+                .filter(|v| !v.is_empty()),
+            std::env::var("SYMPHONY_INTERNAL_TOKEN")
+                .ok()
+                .filter(|v| !v.is_empty()),
+        ) {
+            (Some(url), Some(token)) => match HttpApprovalSource::new(&url, &token) {
+                Ok(source) => Arc::new(source),
+                Err(e) => {
+                    tracing::error!(error = %e, "approval source unavailable; nothing will be dispatched");
+                    Arc::new(MissingApprovalSource)
+                }
+            },
+            _ => {
+                tracing::error!(
+                    "SYMPHONY_WEB_URL / SYMPHONY_INTERNAL_TOKEN not set; nothing will be dispatched"
+                );
+                Arc::new(MissingApprovalSource)
+            }
+        }
+    };
+    // Writable repositories whose default branch must be protected.
+    let mut repos: Vec<String> = service_config
+        .workspace_repos
+        .iter()
+        .filter(|r| r.mode == symphony_platform::config::repos::RepoMode::Write)
+        .map(|r| r.slug.clone())
+        .collect();
+    if repos.is_empty() {
+        repos.push(
+            service_config
+                .workspace_single_repo
+                .as_ref()
+                .map(|s| s.slug.clone())
+                .unwrap_or_else(|| service_config.tracker_project_slug.clone()),
+        );
+    }
     Ok(Arc::new(FlowContext {
         api: Arc::new(api),
+        approvals,
         store: Arc::new(symphony_platform::flow::IssueStateStore::new(
             &service_config.workspace_root,
         )),
+        project: service_config.tracker_project_slug.clone(),
+        repos,
         settings: FlowSettings {
             max_consecutive_failures: harness.max_consecutive_failures,
             max_no_progress_runs: harness.max_no_progress_runs,
             login_check_command: harness.login_check_command.clone(),
             login_check_env: symphony_platform::agent::harness_env::current_harness_env(&[]),
+            fast_labels: service_config.gate.fast_labels.clone(),
             ..FlowSettings::default()
         },
     }))

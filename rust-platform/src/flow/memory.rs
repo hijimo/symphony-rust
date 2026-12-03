@@ -149,9 +149,11 @@ impl MemoryFlowApi {
 }
 
 fn tick(s: &mut MemoryState) -> DateTime<Utc> {
+    // Strictly increasing, but never ahead of the real clock for long.
+    let now = Utc::now();
     let t = match s.clock {
-        Some(t) => t + Duration::seconds(1),
-        None => Utc::now(),
+        Some(prev) if prev >= now => prev + Duration::milliseconds(1),
+        _ => now,
     };
     s.clock = Some(t);
     t

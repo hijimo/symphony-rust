@@ -83,6 +83,10 @@ pub struct Orchestrator {
     last_login_probe: Option<Instant>,
     login_probe_running: bool,
     alerts: flow::AlertMap,
+    /// Username of the GitLab token (agent and Symphony share it).
+    token_user: Option<String>,
+    /// Branch protection results per repository (design §6.1).
+    protection_cache: std::collections::HashMap<String, (Instant, Result<(), String>)>,
 }
 
 impl Orchestrator {
@@ -118,6 +122,8 @@ impl Orchestrator {
             last_login_probe: None,
             login_probe_running: false,
             alerts: Default::default(),
+            token_user: None,
+            protection_cache: Default::default(),
         }
     }
 

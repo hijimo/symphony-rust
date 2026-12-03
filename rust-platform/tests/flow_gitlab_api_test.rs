@@ -228,3 +228,68 @@ async fn server_errors_are_transient_and_client_errors_are_not() {
     assert!(api.issue(5).await.unwrap_err().is_transient());
     assert!(!api.current_user().await.unwrap_err().is_transient());
 }
+
+// --- web-platform's internal approval API (contract for P4) ---
+
+use symphony_platform::flow::approvals::{ApprovalSource, HttpApprovalSource};
+use symphony_platform::stage::Gate;
+
+#[tokio::test]
+async fn approval_records_are_read_with_the_internal_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/internal/v1/approvals"))
+        .and(query_param("project", "acme/app"))
+        .and(query_param("iid", "5"))
+        .and(header("authorization", "Bearer svc"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "track": "plan",
+            "exempt": ["G1", "G2"],
+            "gates": [{"gate": "G3", "content_hash": "sha256:aa", "approved_by": "alice",
+                       "approved_at": "2026-12-01T00:00:00Z"}],
+            "approvers": {"G3": ["alice"]},
+            "merge_confirmations": ["abc"]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/internal/v1/approvals"))
+        .and(query_param("iid", "6"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/internal/v1/approvals/invalidate"))
+        .and(header("authorization", "Bearer svc"))
+        .and(body_json(json!({
+            "project": "acme/app", "iid": 5, "from_gate": "G2", "reason": "changed"
+        })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let source = HttpApprovalSource::new(&server.uri(), "svc").unwrap();
+    let r = source.records("acme/app", 5).await.unwrap();
+    assert_eq!(r.track, "plan");
+    assert!(r.is_exempt(Gate::G1) && !r.is_exempt(Gate::G3));
+    assert_eq!(r.approval(Gate::G3).unwrap().content_hash, "sha256:aa");
+    assert_eq!(r.merge_confirmations, vec!["abc"]);
+    let none = source.records("acme/app", 6).await.unwrap();
+    assert!(none.gates.is_empty() && none.track == "full");
+    source
+        .invalidate("acme/app", 5, Gate::G2, "changed")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn approval_api_errors_are_unavailable() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/internal/v1/approvals"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let source = HttpApprovalSource::new(&server.uri(), "svc").unwrap();
+    assert!(source.records("acme/app", 5).await.is_err());
+}

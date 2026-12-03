@@ -21,7 +21,8 @@ use super::retry::{compute_retry_delay, release_claim, schedule_retry, RetrySche
 use super::scheduler::{is_active_state, is_terminal_state};
 use super::Orchestrator;
 use crate::agent::runner::{AgentIssue, RunOutcome, RunReport};
-use crate::flow::{FlowApi, IssueStateStore};
+use crate::flow::approvals::{self, ApprovalSource, InvalidGate};
+use crate::flow::{FlowApi, FlowIssue, IssueStateStore};
 use crate::models::{normalize_state, CancelReason, CodexEventUpdate, Issue, RetryKind};
 use crate::stage::{Stage, StageGroup, LABEL_BLOCKED, LABEL_FAILED};
 
@@ -40,6 +41,11 @@ pub struct FlowSettings {
     pub login_check_interval: Duration,
     /// Environment of the login check (same as the harness).
     pub login_check_env: Vec<(String, String)>,
+    /// Labels that put an issue on the fast track when a G3 approver adds
+    /// them (design §3.1).
+    pub fast_labels: Vec<String>,
+    /// How long a branch protection check result is reused.
+    pub protection_check_ttl: Duration,
 }
 
 impl Default for FlowSettings {
@@ -51,6 +57,8 @@ impl Default for FlowSettings {
             login_check_command: "kiro-cli whoami".to_string(),
             login_check_interval: Duration::from_secs(300),
             login_check_env: Vec::new(),
+            fast_labels: Vec::new(),
+            protection_check_ttl: Duration::from_secs(300),
         }
     }
 }
@@ -58,7 +66,13 @@ impl Default for FlowSettings {
 /// Everything the flow needs besides the tracker.
 pub struct FlowContext {
     pub api: Arc<dyn FlowApi>,
+    pub approvals: Arc<dyn ApprovalSource>,
     pub store: Arc<IssueStateStore>,
+    /// GitLab project path of the issues.
+    pub project: String,
+    /// Writable repositories (project paths) whose default branch must be
+    /// protected before development starts (design §6.1).
+    pub repos: Vec<String>,
     pub settings: FlowSettings,
 }
 
@@ -209,6 +223,18 @@ impl Orchestrator {
             return Admission::Skip("Merging is handled by the merger".into());
         }
 
+        // Approvals (design §3.4): labels alone never authorize a stage.
+        if let Err(hold) = self.check_gates(&flow, &fresh, stage).await {
+            return hold;
+        }
+
+        // Branch protection before development (design §6.1).
+        if matches!(stage, Stage::Todo | Stage::InProgress) {
+            if let Err(why) = self.check_protection(&flow).await {
+                return Admission::Hold(why);
+            }
+        }
+
         let mut admitted = issue.clone();
         let mut run_stage = stage;
         if stage == Stage::Todo {
@@ -220,6 +246,173 @@ impl Orchestrator {
         admitted.state = normalize_state(run_stage.label());
         admitted.labels = fresh.labels.iter().map(|l| l.to_lowercase()).collect();
         Admission::Run(Box::new(admitted), Some(run_stage))
+    }
+
+    /// Gate check of one admission. `Err` carries the admission to return.
+    async fn check_gates(
+        &mut self,
+        flow: &FlowContext,
+        issue: &FlowIssue,
+        stage: Stage,
+    ) -> Result<(), Admission> {
+        let issue_id = issue.iid.to_string();
+        let Some(user) = self.token_user(flow).await else {
+            return Err(Admission::Hold("token user unknown".into()));
+        };
+        let records = match flow.approvals.records(&flow.project, issue.iid).await {
+            Ok(r) => {
+                self.clear_alert("", "approvals_unavailable");
+                r
+            }
+            Err(e) => {
+                self.set_alert(
+                    "",
+                    "approvals_unavailable",
+                    format!("无法读取审批记录，暂停派发：{e}"),
+                );
+                return Err(Admission::Hold(e.to_string()));
+            }
+        };
+        // New approvals reset the failure budget (design §5.6).
+        let key = records.key();
+        flow.store.update(&issue_id, |r| {
+            if r.approvals_key.as_deref() != Some(key.as_str()) {
+                if r.approvals_key.is_some() {
+                    r.reset_failures();
+                }
+                r.approvals_key = Some(key.clone());
+            }
+        });
+        let invalid = approvals::check(
+            flow.api.as_ref(),
+            &records,
+            issue,
+            stage,
+            &flow.settings.fast_labels,
+            &user,
+        )
+        .await
+        .map_err(|e| Admission::Hold(e.to_string()))?;
+        if invalid.is_empty() {
+            self.clear_alert(&issue_id, "approval_mismatch");
+            return Ok(());
+        }
+        self.on_invalid_gates(flow, issue, stage, &invalid).await;
+        Err(Admission::Skip(format!("gates do not hold: {invalid:?}")))
+    }
+
+    /// Design §3.4: before Spec/Plan the issue goes back to the review of
+    /// the first failing gate (later approvals lapse); before development
+    /// it gets `symphony/blocked` and waits for the approver.
+    async fn on_invalid_gates(
+        &mut self,
+        flow: &FlowContext,
+        issue: &FlowIssue,
+        stage: Stage,
+        invalid: &[InvalidGate],
+    ) {
+        let iid = issue.iid;
+        let describe = |g: &InvalidGate| {
+            let what = match g.gate {
+                crate::stage::Gate::G1 => "intent（issue 描述）",
+                crate::stage::Gate::G2 => "spec 评论",
+                crate::stage::Gate::G3 => "Task 清单和子 Task",
+            };
+            let why = if g.reason == "missing" {
+                "没有有效的审批记录"
+            } else {
+                "审批后内容被修改"
+            };
+            format!("- {}：{what}{why}", g.gate.as_str())
+        };
+        let list: Vec<String> = invalid.iter().map(describe).collect();
+        let gates: Vec<&str> = invalid.iter().map(|g| g.gate.as_str()).collect();
+        if stage.is_read_only() {
+            let first = invalid[0].gate;
+            let review = first.review_stage();
+            tracing::warn!(iid, gate = first.as_str(), "gate lapsed; back to review");
+            if let Err(e) = flow.api.set_stage(iid, review).await {
+                tracing::warn!(iid, error = %e, "moving back to review failed");
+                return;
+            }
+            if let Err(e) = flow
+                .approvals
+                .invalidate(&flow.project, iid, first, "content changed after approval")
+                .await
+            {
+                tracing::warn!(iid, error = %e, "invalidating approvals failed");
+            }
+            let body = format!(
+                "{} gate={} -->\nSymphony 没有派发 {} 阶段：\n{}\n\n已退回 `{}`，{} 及之后的审批一并失效，需要重新审批。",
+                approvals::GATE_REVERTED_MARKER,
+                first.as_str(),
+                stage.label(),
+                list.join("\n"),
+                review.label(),
+                first.as_str(),
+            );
+            let _ = flow.api.comment(iid, &body).await;
+        } else {
+            tracing::warn!(iid, gates = ?gates, "approved content changed; blocking development");
+            if let Err(e) = flow.api.add_labels(iid, &[LABEL_BLOCKED]).await {
+                tracing::warn!(iid, error = %e, "adding symphony/blocked failed");
+                return;
+            }
+            let body = format!(
+                "{} gates={} -->\nSymphony 暂停开发阶段：\n{}\n\n审批人在收件箱中选择\"接受变更\"（按新内容重新审批）或\"退回到 Spec / Plan\"。",
+                approvals::APPROVAL_BLOCKED_MARKER,
+                gates.join(","),
+                list.join("\n"),
+            );
+            let _ = flow.api.comment(iid, &body).await;
+            self.set_alert(
+                &iid.to_string(),
+                "approval_mismatch",
+                format!("#{iid} 的审批与当前内容不一致：{}", gates.join(", ")),
+            );
+        }
+    }
+
+    /// Default branches of the writable repositories must be protected
+    /// against developer pushes (design §6.1). Results are cached.
+    async fn check_protection(&mut self, flow: &FlowContext) -> Result<(), String> {
+        let ttl = flow.settings.protection_check_ttl;
+        let mut problems = Vec::new();
+        for repo in &flow.repos {
+            if let Some((at, ok)) = self.protection_cache.get(repo) {
+                if at.elapsed() < ttl {
+                    if let Err(p) = ok {
+                        problems.push(p.clone());
+                    }
+                    continue;
+                }
+            }
+            let result = match flow.api.default_branch(repo).await {
+                Ok(branch) => match flow.api.protected_branch(repo, &branch).await {
+                    Ok(Some(p)) if p.blocks_developers() => Ok(()),
+                    Ok(_) => Err(format!(
+                        "{repo} 的默认分支 {branch} 未受保护，或 Developer 可以直接推送"
+                    )),
+                    Err(e) if e.is_transient() => return Err(e.to_string()),
+                    Err(e) => Err(format!("{repo}: {e}")),
+                },
+                Err(e) if e.is_transient() => return Err(e.to_string()),
+                Err(e) => Err(format!("{repo}: {e}")),
+            };
+            if let Err(p) = &result {
+                problems.push(p.clone());
+            }
+            self.protection_cache
+                .insert(repo.clone(), (Instant::now(), result));
+        }
+        if problems.is_empty() {
+            self.clear_alert("", "branch_protection");
+            Ok(())
+        } else {
+            let message = format!("开发阶段暂停派发：{}", problems.join("；"));
+            self.set_alert("", "branch_protection", message.clone());
+            Err(message)
+        }
     }
 
     /// Put `symphony/failed` on the issue with a comment (design §3.1, §5.6).
@@ -411,6 +604,9 @@ impl Orchestrator {
 
         // Counted failures of this run.
         let mut failures: Vec<String> = Vec::new();
+        if let Some(reason) = self.check_transition(&flow, issue_id, &entry).await {
+            failures.push(reason);
+        }
         for cmd in &report.timed_out_commands {
             let rec = flow.store.load(issue_id);
             if rec.last_timed_out_command.as_deref() == Some(cmd.as_str()) {
@@ -462,6 +658,118 @@ impl Orchestrator {
         let delays = flow.settings.continuation_delays_ms;
         let delay = delays[streak.min(delays.len() - 1)];
         self.continue_or_release(issue_id, &identifier, delay).await;
+    }
+
+    /// Username of the token's account, fetched once.
+    async fn token_user(&mut self, flow: &FlowContext) -> Option<String> {
+        if self.token_user.is_none() {
+            match flow.api.current_user().await {
+                Ok(u) => self.token_user = Some(u),
+                Err(e) => tracing::warn!(error = %e, "failed to read the token user"),
+            }
+        }
+        self.token_user.clone()
+    }
+
+    /// Post-run label check (design §3.2): the harness may only make its
+    /// own stage changes. Anything else it did is rolled back and counted.
+    /// Changes by people are kept. GitLab errors skip the check.
+    async fn check_transition(
+        &mut self,
+        flow: &FlowContext,
+        issue_id: &str,
+        entry: &crate::models::RunningEntry,
+    ) -> Option<String> {
+        let from = entry.stage?;
+        let iid = iid_of(issue_id)?;
+        let fresh = match flow.api.issue(iid).await {
+            Ok(i) => i,
+            Err(e) => {
+                tracing::warn!(issue_id, error = %e, "post-run label check skipped");
+                return None;
+            }
+        };
+        if fresh.closed {
+            return None;
+        }
+        let to = fresh.stage();
+        let illegal_markers: Vec<&str> =
+            [crate::stage::LABEL_FAILED, crate::stage::LABEL_CANCELLED]
+                .into_iter()
+                .filter(|l| fresh.has_label(l))
+                .collect();
+        let stage_ok = to.is_some_and(|t| from.harness_may_move_to(t));
+        if stage_ok && illegal_markers.is_empty() {
+            return None;
+        }
+        let user = self.token_user(flow).await?;
+        let events = match flow.api.label_events(iid).await {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!(issue_id, error = %e, "post-run label check skipped");
+                return None;
+            }
+        };
+        // Allow for clock skew between Symphony and GitLab.
+        let since = entry.started_at_utc - chrono::Duration::seconds(30);
+        let by_agent = |label: &str| {
+            events
+                .iter()
+                .rev()
+                .filter(|e| e.created_at >= since && e.label.eq_ignore_ascii_case(label))
+                .find(|e| e.action == crate::flow::LabelAction::Add)
+                .is_some_and(|e| e.user == user)
+        };
+        let mut changes = Vec::new();
+        if !stage_ok {
+            let to_label = to.map_or("(none)", |t| t.label());
+            let agent_moved = match to {
+                Some(t) => by_agent(t.label()),
+                // The stage label was removed: by whom?
+                None => events
+                    .iter()
+                    .rev()
+                    .filter(|e| e.created_at >= since && e.label.eq_ignore_ascii_case(from.label()))
+                    .find(|e| e.action == crate::flow::LabelAction::Remove)
+                    .is_some_and(|e| e.user == user),
+            };
+            if agent_moved {
+                changes.push(format!("{} -> {to_label}", from.label()));
+            }
+        }
+        let markers: Vec<&str> = illegal_markers
+            .into_iter()
+            .filter(|l| by_agent(l))
+            .collect();
+        changes.extend(markers.iter().map(|l| format!("added {l}")));
+        if changes.is_empty() {
+            return None;
+        }
+        let summary = changes.join(", ");
+        tracing::warn!(issue_id, change = %summary, "illegal label change by the harness; rolling back");
+        if let Err(e) = flow.api.set_stage(iid, from).await {
+            tracing::warn!(issue_id, error = %e, "rolling back the stage failed");
+        }
+        if !markers.is_empty() {
+            if let Err(e) = flow.api.remove_labels(iid, &markers).await {
+                tracing::warn!(issue_id, error = %e, "removing marker labels failed");
+            }
+        }
+        let body = format!(
+            "<!-- symphony:illegal-transition from={} -->\n             Symphony 回滚了本次运行中不允许的 label 变更：{summary}。\n\n             {} 阶段的运行只能保持当前阶段，或改为：{}；`symphony/failed`、`symphony/cancelled` 只由 Symphony 设置。这次计一次失败。",
+            from.label(),
+            from.label(),
+            crate::stage::PRIORITY
+                .iter()
+                .filter(|t| **t != from && from.harness_may_move_to(**t))
+                .map(|t| t.label())
+                .collect::<Vec<_>>()
+                .join("、"),
+        );
+        if let Err(e) = flow.api.comment(iid, &body).await {
+            tracing::warn!(issue_id, error = %e, "failed to post the rollback comment");
+        }
+        Some(format!("illegal label change: {summary}"))
     }
 
     pub(super) fn schedule_failure_retry(

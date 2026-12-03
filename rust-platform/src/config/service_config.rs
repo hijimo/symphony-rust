@@ -102,6 +102,25 @@ impl Default for HarnessConfig {
     }
 }
 
+/// Approval gates (design §3.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateConfig {
+    /// Check approvals before every dispatch. `false` is for development
+    /// only: every gate counts as waived.
+    pub enforce: bool,
+    /// Labels that waive G1–G3 when a G3 approver adds them (`hotfix`).
+    pub fast_labels: Vec<String>,
+}
+
+impl Default for GateConfig {
+    fn default() -> Self {
+        Self {
+            enforce: true,
+            fast_labels: Vec::new(),
+        }
+    }
+}
+
 /// Typed runtime configuration (SPEC Section 4.1.3 + Section 6.4).
 /// Single-repo checkout source (self-verification design §4.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +168,7 @@ pub struct ServiceConfig {
 
     // -- harness (kiro-cli) --
     pub harness: HarnessConfig,
+    pub gate: GateConfig,
 
     // -- extensions --
     pub server_port: Option<u16>,
@@ -184,6 +204,7 @@ impl Default for ServiceConfig {
             max_concurrent_agents_by_state: HashMap::new(),
             blocker_check_states: vec!["todo".to_string()],
             harness: HarnessConfig::default(),
+            gate: GateConfig::default(),
             server_port: None,
             ssh_hosts: Vec::new(),
             max_concurrent_agents_per_host: None,
@@ -345,6 +366,19 @@ impl ServiceConfig {
 
         let harness = parse_harness_config(&agent);
 
+        // -- gate section (design §3.1, §3.4) --
+        let gate_section = get_section(config, "gate");
+        let gate = GateConfig {
+            enforce: match gate_section.get("enforce") {
+                Some(YamlValue::Bool(b)) => *b,
+                _ => true,
+            },
+            fast_labels: get_string_list_or_default(&gate_section, "fast_labels", Vec::new()),
+        };
+        if !gate.enforce {
+            tracing::warn!("gate.enforce is false: approvals are NOT checked before dispatch");
+        }
+
         // -- server extension --
         let server = get_section(config, "server");
         let server_port = get_optional_u16(&server, "port");
@@ -380,6 +414,7 @@ impl ServiceConfig {
             max_concurrent_agents_by_state,
             blocker_check_states,
             harness,
+            gate,
             server_port,
             ssh_hosts,
             max_concurrent_agents_per_host,
@@ -857,6 +892,15 @@ mod tests {
     }
 
     #[test]
+    fn test_gate_section() {
+        let content = "---\ntracker:\n  kind: gitlab\n  api_key: k\n  project_slug: a/b\ngate:\n  enforce: false\n  fast_labels: [hotfix]\n---\np\n";
+        let workflow = parse_workflow(content).unwrap();
+        let config = ServiceConfig::from_workflow(&workflow, Path::new("/tmp")).unwrap();
+        assert!(!config.gate.enforce);
+        assert_eq!(config.gate.fast_labels, vec!["hotfix"]);
+    }
+
+    #[test]
     fn test_gitlab_uses_fixed_stage_labels() {
         let content = r#"---
 tracker:
@@ -892,6 +936,7 @@ p
             .workflow_labels
             .iter()
             .any(|l| l.starts_with("symphony/")));
+        assert_eq!(config.gate, GateConfig::default());
         // Keys match the scheduler's normalized state names.
         assert_eq!(
             config.max_concurrent_agents_by_state.get("in_progress"),

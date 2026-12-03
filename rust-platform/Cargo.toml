@@ -25,6 +25,8 @@ arc-swap = "1"
 libc = "0.2"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
+sha2 = "0.11.0"
+hex = "0.4"
 
 [dev-dependencies]
 tokio-test = "0.4"

@@ -5,6 +5,7 @@
 //! child Tasks, branches and merge requests. The generic `Tracker` /
 //! `Platform` traits stay as they are for the other trackers.
 
+pub mod approvals;
 pub mod gitlab;
 pub mod memory;
 pub mod state_store;
