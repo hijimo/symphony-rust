@@ -228,7 +228,8 @@ impl GiteaAdapter {
     }
 
     fn convert_issue(&self, gi: GiteaIssue) -> Issue {
-        let workflow_state = if gi.state.eq_ignore_ascii_case("closed") {
+        let closed = gi.state.eq_ignore_ascii_case("closed");
+        let workflow_state = if closed {
             Some(self.inferred_closed_issue_state())
         } else {
             self.extract_workflow_state(&gi.labels)
@@ -245,6 +246,7 @@ impl GiteaAdapter {
             url: gi.html_url,
             assignee: gi.assignee.map(|u| u.login),
             workflow_state,
+            closed,
             branch_name,
             priority: None,
             labels,

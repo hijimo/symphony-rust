@@ -52,6 +52,8 @@ pub enum OrchestratorQuery {
 pub enum OrchestratorEvent {
     /// Trigger an immediate poll + reconciliation cycle.
     ForceRefresh,
+    /// Resume dispatch after a lost login was fixed (design §5.6).
+    ResumeDispatch,
 }
 
 // --- Response types (SPEC Section 13.7.2) ---
@@ -65,6 +67,12 @@ pub struct StateResponse {
     pub retrying: Vec<RetryRow>,
     pub codex_totals: CodexTotalsJson,
     pub rate_limits: Option<serde_json::Value>,
+    /// Why dispatch is paused (lost kiro-cli login), `None` while running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch_paused: Option<String>,
+    /// Things people should look at (inbox system alerts).
+    #[serde(default)]
+    pub alerts: Vec<crate::orchestrator::Alert>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -157,6 +165,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(dashboard_handler))
         .route("/api/v1/state", get(get_state_handler))
         .route("/api/v1/refresh", post(refresh_handler))
+        .route("/api/v1/resume", post(resume_handler))
         .route("/api/v1/{identifier}", get(get_issue_handler))
         .with_state(state)
 }
@@ -257,6 +266,12 @@ async fn get_issue_handler(
         )
             .into_response(),
     }
+}
+
+/// POST /api/v1/resume — Resume dispatch after the login was fixed.
+async fn resume_handler(State(state): State<AppState>) -> StatusCode {
+    let _ = state.event_tx.send(OrchestratorEvent::ResumeDispatch).await;
+    StatusCode::ACCEPTED
 }
 
 /// POST /api/v1/refresh — Trigger immediate poll + reconciliation.
@@ -414,6 +429,8 @@ mod tests {
                 seconds_running: 1834.2,
             },
             rate_limits: None,
+            dispatch_paused: None,
+            alerts: vec![],
         }
     }
 

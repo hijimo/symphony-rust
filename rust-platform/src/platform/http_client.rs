@@ -278,6 +278,7 @@ impl HttpClient {
             .map(|s| s.as_str())
             .collect();
         required_labels.extend(crate::agent::validation::ALL_LABELS);
+        required_labels.extend(crate::stage::MARKER_LABELS);
         required_labels.sort_unstable();
         required_labels.dedup();
 

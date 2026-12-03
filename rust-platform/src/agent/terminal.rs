@@ -746,7 +746,17 @@ mod tests {
         assert!(RunRegistry::new(&ws).path().exists());
 
         drop(lock);
-        assert_eq!(reap_leftover_groups(root.path()).await, 1);
+        // A command forked by a parallel test may hold a copy of the lock fd
+        // until it execs, so allow a few attempts.
+        let mut reaped = 0;
+        for _ in 0..20 {
+            reaped = reap_leftover_groups(root.path()).await;
+            if reaped > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(reaped, 1);
         assert_eq!(child.wait().await.unwrap().signal(), Some(9));
     }
 

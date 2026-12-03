@@ -280,6 +280,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ));
                     orchestrator.set_tracker(tracker);
                     tracing::info!("GitLab tracker wired into orchestrator");
+                    match build_flow_context(&service_config) {
+                        Ok(flow) => {
+                            orchestrator.set_flow(flow);
+                            tracing::info!("requirement flow enabled");
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "failed to build the GitLab flow client; requirement flow disabled")
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "Failed to create GitLab adapter, dispatch disabled");
@@ -351,6 +360,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .send(ModelOrchestratorEvent::ForceRefresh)
                             .await;
                     }
+                    OrchestratorEvent::ResumeDispatch => {
+                        let _ = orch_event_tx
+                            .send(ModelOrchestratorEvent::ResumeDispatch)
+                            .await;
+                    }
                 }
             }
         });
@@ -417,6 +431,32 @@ fn resolve_workflow_path(cli: &Cli) -> PathBuf {
 
     // Default
     PathBuf::from(DEFAULT_WORKFLOW_FILE)
+}
+
+/// GitLab requirement flow: flow API, persistent issue state, tunables.
+fn build_flow_context(
+    service_config: &ServiceConfig,
+) -> Result<Arc<symphony_platform::orchestrator::FlowContext>, symphony_platform::flow::FlowError> {
+    use symphony_platform::orchestrator::{FlowContext, FlowSettings};
+    let api = symphony_platform::flow::GitlabFlowApi::new(
+        &service_config.tracker_endpoint,
+        &service_config.tracker_api_key,
+        &service_config.tracker_project_slug,
+    )?;
+    let harness = &service_config.harness;
+    Ok(Arc::new(FlowContext {
+        api: Arc::new(api),
+        store: Arc::new(symphony_platform::flow::IssueStateStore::new(
+            &service_config.workspace_root,
+        )),
+        settings: FlowSettings {
+            max_consecutive_failures: harness.max_consecutive_failures,
+            max_no_progress_runs: harness.max_no_progress_runs,
+            login_check_command: harness.login_check_command.clone(),
+            login_check_env: symphony_platform::agent::harness_env::current_harness_env(&[]),
+            ..FlowSettings::default()
+        },
+    }))
 }
 
 fn build_platform_config(

@@ -201,6 +201,7 @@ pub fn make_test_issue(id: u64, title: &str, state: Option<&str>) -> Issue {
         url: format!("https://example.com/issues/{}", id),
         assignee: None,
         workflow_state: state.map(|s| s.to_string()),
+        closed: false,
         branch_name: format!("issue-{}", id),
         priority: None,
         labels: state.map(|s| vec![s.to_string()]).unwrap_or_default(),

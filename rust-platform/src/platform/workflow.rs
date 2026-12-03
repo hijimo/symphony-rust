@@ -462,6 +462,7 @@ mod tests {
             url: "https://github.com/test/test/issues/42".to_string(),
             assignee: None,
             workflow_state: None,
+            closed: false,
             branch_name: "symphony/issue-42".to_string(),
             priority: None,
             labels,

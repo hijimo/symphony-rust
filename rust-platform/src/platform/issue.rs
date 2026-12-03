@@ -40,6 +40,9 @@ pub struct Issue {
     pub url: String,
     pub assignee: Option<String>,
     pub workflow_state: Option<String>,
+    /// The issue is closed on the platform (always terminal, design §3.1).
+    #[serde(default)]
+    pub closed: bool,
     pub branch_name: String,
     pub priority: Option<u8>,
     pub labels: Vec<String>,

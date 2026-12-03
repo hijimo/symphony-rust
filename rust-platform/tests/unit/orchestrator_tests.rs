@@ -141,6 +141,7 @@ mod sort_for_dispatch {
             url: format!("https://example.com/issues/{}", id),
             assignee: None,
             workflow_state: Some("workflow::todo".to_string()),
+            closed: false,
             branch_name: format!("issue-{}", id),
             priority,
             labels: vec!["workflow::todo".to_string()],

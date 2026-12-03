@@ -47,6 +47,61 @@ pub enum AgentError {
     ReadOnlyViolation(String),
 }
 
+impl AgentError {
+    /// How the orchestrator treats this error (design §5.6).
+    pub fn outcome(&self) -> RunOutcome {
+        match self {
+            Self::Cancelled | Self::Harness(AcpError::Cancelled) => RunOutcome::Cancelled,
+            Self::Harness(e) if e.is_login_lost() => RunOutcome::LoginLost(e.to_string()),
+            Self::Harness(e) if e.is_transient() => RunOutcome::Transient(e.to_string()),
+            // Checkout and hook failures are mostly GitLab or network
+            // trouble; they must not exhaust the failure budget.
+            Self::Workspace(e) => RunOutcome::Transient(e.to_string()),
+            other => RunOutcome::Failed(other.to_string()),
+        }
+    }
+}
+
+/// Classified end of one run.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunOutcome {
+    /// The prompt ended normally (`end_turn`, `max_tokens`, `max_turn_requests`).
+    Finished,
+    /// Our cancellation token fired.
+    Cancelled,
+    /// Counts against the stage group's failure budget.
+    Failed(String),
+    /// Retried with backoff without counting.
+    Transient(String),
+    /// kiro-cli has no usable login; all dispatch pauses.
+    LoginLost(String),
+}
+
+/// What a run tells the orchestrator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunReport {
+    pub outcome: RunOutcome,
+    /// Terminal commands ended by `agent.max_tool_runtime_ms`, in order.
+    pub timed_out_commands: Vec<String>,
+    pub credit_used: f64,
+}
+
+impl RunReport {
+    pub fn new(outcome: RunOutcome) -> Self {
+        Self {
+            outcome,
+            timed_out_commands: Vec::new(),
+            credit_used: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct RunExtras {
+    timed_out_commands: Vec<String>,
+    credit_used: f64,
+}
+
 /// Build prompt repo contexts from config + marker state (design §6.1).
 fn repo_contexts(
     specs: &[RepoSpec],
@@ -407,6 +462,40 @@ impl AgentRunner {
         attempt: Option<u32>,
         state_refresher: Arc<dyn IssueStateRefresher>,
     ) -> Result<(), AgentError> {
+        let mut usage = RunExtras::default();
+        self.run_attempt_inner(issue, attempt, state_refresher, &mut usage)
+            .await
+    }
+
+    /// [`run_attempt`](Self::run_attempt) with the classified outcome the
+    /// orchestrator needs (design §5.6).
+    pub async fn run_attempt_report(
+        &self,
+        issue: AgentIssue,
+        attempt: Option<u32>,
+        state_refresher: Arc<dyn IssueStateRefresher>,
+    ) -> RunReport {
+        let mut extras = RunExtras::default();
+        let result = self
+            .run_attempt_inner(issue, attempt, state_refresher, &mut extras)
+            .await;
+        RunReport {
+            outcome: match &result {
+                Ok(()) => RunOutcome::Finished,
+                Err(e) => e.outcome(),
+            },
+            timed_out_commands: extras.timed_out_commands,
+            credit_used: extras.credit_used,
+        }
+    }
+
+    async fn run_attempt_inner(
+        &self,
+        issue: AgentIssue,
+        attempt: Option<u32>,
+        state_refresher: Arc<dyn IssueStateRefresher>,
+        extras: &mut RunExtras,
+    ) -> Result<(), AgentError> {
         // 0. Snapshot config at start (isolation from hot reload)
         let config_snapshot = self.config_holder.load();
         let service_config = &config_snapshot.service;
@@ -610,6 +699,12 @@ impl AgentRunner {
         if !outside.is_empty() {
             tracing::warn!(issue_id = %issue.id, files = ?outside, "harness loaded steering outside the workspace");
         }
+        extras.credit_used = usage.credit_used;
+        extras.timed_out_commands = client
+            .timed_out_commands()
+            .into_iter()
+            .map(|c| c.command)
+            .collect();
         drop(client);
         self.workspace_mgr.run_after_run(&ws.path).await;
         validation::remove_e2e_run(&root, &run_id);

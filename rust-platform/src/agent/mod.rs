@@ -20,4 +20,7 @@ pub mod validation;
 
 pub use crate::models::{CodexEventUpdate, TokenUsage};
 pub use acp_client::{AcpClient, AcpError, AcpOptions, RunUsage, StopReason};
-pub use runner::{AgentBlockerRef, AgentError, AgentIssue, AgentRunner, IssueStateRefresher};
+pub use runner::{
+    AgentBlockerRef, AgentError, AgentIssue, AgentRunner, IssueStateRefresher, RunOutcome,
+    RunReport,
+};

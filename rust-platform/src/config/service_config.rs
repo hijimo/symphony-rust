@@ -81,9 +81,12 @@ pub struct HarnessConfig {
     pub max_consecutive_failures: u32,
     /// Consecutive runs without progress that count as one failure.
     pub max_no_progress_runs: u32,
+    /// Checks the kiro-cli login while dispatch is paused (design §5.6).
+    pub login_check_command: String,
 }
 
 pub const DEFAULT_HARNESS_COMMAND: &str = "kiro-cli acp --agent-engine v3 --auth-method cli";
+pub const DEFAULT_LOGIN_CHECK_COMMAND: &str = "kiro-cli whoami";
 
 impl Default for HarnessConfig {
     fn default() -> Self {
@@ -94,6 +97,7 @@ impl Default for HarnessConfig {
             handshake_timeout_ms: 120_000,
             max_consecutive_failures: 3,
             max_no_progress_runs: 3,
+            login_check_command: DEFAULT_LOGIN_CHECK_COMMAND.to_string(),
         }
     }
 }
@@ -247,8 +251,28 @@ impl ServiceConfig {
                 "Done".to_string(),
             ],
         );
-        let workflow_labels =
+        let mut workflow_labels =
             get_string_list_or_default(&tracker, "workflow_labels", default_workflow_labels());
+        // GitLab runs the requirement lifecycle with fixed stage labels
+        // (design §3.1); configured state lists cannot change them.
+        let active_states = if tracker_kind == TrackerKind::GitLab {
+            let stages = crate::stage::dispatch_labels();
+            if tracker.contains_key("active_states") && active_states != stages {
+                tracing::warn!(
+                    configured = ?active_states,
+                    used = ?stages,
+                    "tracker.active_states is ignored for GitLab; stage labels are fixed"
+                );
+            }
+            for label in crate::stage::waiting_labels() {
+                if !workflow_labels.iter().any(|l| l == &label) {
+                    workflow_labels.push(label);
+                }
+            }
+            stages
+        } else {
+            active_states
+        };
 
         // -- polling section --
         let polling = get_section(config, "polling");
@@ -725,6 +749,11 @@ fn parse_harness_config(agent: &HashMap<String, YamlValue>) -> HarnessConfig {
             "max_no_progress_runs",
             d.max_no_progress_runs as u64,
         ) as u32,
+        login_check_command: get_string_or_default(
+            agent,
+            "login_check_command",
+            d.login_check_command,
+        ),
     }
 }
 
@@ -738,7 +767,8 @@ fn parse_state_concurrency_map(agent: &HashMap<String, YamlValue>) -> HashMap<St
             if let (YamlValue::String(state), YamlValue::Number(n)) = (k, v) {
                 if let Some(limit) = n.as_u64() {
                     if limit > 0 {
-                        result.insert(state.to_lowercase(), limit as usize);
+                        // Same key as the scheduler's `normalize_state`.
+                        result.insert(crate::models::normalize_state(state), limit as usize);
                     }
                 }
             }
@@ -827,6 +857,53 @@ mod tests {
     }
 
     #[test]
+    fn test_gitlab_uses_fixed_stage_labels() {
+        let content = r#"---
+tracker:
+  kind: gitlab
+  api_key: k
+  project_slug: acme/app
+  active_states: [Todo, In Progress, Rework]
+  workflow_labels: [Human Review]
+agent:
+  max_concurrent_agents_by_state:
+    In Progress: 2
+    doc:spec: 1
+---
+p
+"#;
+        let workflow = parse_workflow(content).unwrap();
+        let config = ServiceConfig::from_workflow(&workflow, Path::new("/tmp")).unwrap();
+        assert_eq!(
+            config.active_states,
+            vec!["doc:spec", "doc:plan", "Todo", "In Progress", "Merging"]
+        );
+        for label in [
+            "Human Review",
+            "doc:intent",
+            "doc:intent-review",
+            "doc:spec-review",
+            "doc:plan-review",
+            "Merge Review",
+        ] {
+            assert!(config.workflow_labels.iter().any(|l| l == label), "{label}");
+        }
+        assert!(!config
+            .workflow_labels
+            .iter()
+            .any(|l| l.starts_with("symphony/")));
+        // Keys match the scheduler's normalized state names.
+        assert_eq!(
+            config.max_concurrent_agents_by_state.get("in_progress"),
+            Some(&2)
+        );
+        assert_eq!(
+            config.max_concurrent_agents_by_state.get("doc:spec"),
+            Some(&1)
+        );
+    }
+
+    #[test]
     fn test_from_workflow_custom_values() {
         let content = r#"---
 tracker:
@@ -879,6 +956,7 @@ Custom prompt.
                 handshake_timeout_ms: 30_000,
                 max_consecutive_failures: 5,
                 max_no_progress_runs: 4,
+                login_check_command: DEFAULT_LOGIN_CHECK_COMMAND.to_string(),
             }
         );
         assert_eq!(
@@ -993,8 +1071,9 @@ P
         let config = ServiceConfig::from_workflow(&workflow, Path::new("/tmp")).unwrap();
 
         assert_eq!(config.max_concurrent_agents_by_state.get("todo"), Some(&3));
+        // Same key as the scheduler's normalize_state ("In Progress" -> "in_progress").
         assert_eq!(
-            config.max_concurrent_agents_by_state.get("in progress"),
+            config.max_concurrent_agents_by_state.get("in_progress"),
             Some(&5)
         );
     }

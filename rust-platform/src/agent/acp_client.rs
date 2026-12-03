@@ -64,6 +64,8 @@ pub enum AcpError {
         method: String,
         code: i64,
         message: String,
+        /// `data.retryErrorType` was `TRANSIENT` (appendix C.8).
+        transient: bool,
     },
 
     #[error("malformed {method} response: {detail}")]
@@ -74,6 +76,33 @@ pub enum AcpError {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// stderr / error text of kiro-cli when its login is missing or lost.
+const NOT_LOGGED_IN: &str = "not logged in";
+
+impl AcpError {
+    /// kiro-cli has no usable login (design §5.6): it exits before
+    /// answering `initialize`, or a request fails with that message.
+    pub fn is_login_lost(&self) -> bool {
+        let text = match self {
+            Self::ProcessExit { stderr, .. } => stderr,
+            Self::Rpc { message, .. } => message,
+            _ => return false,
+        };
+        text.to_lowercase().contains(NOT_LOGGED_IN)
+    }
+
+    /// kiro reported a retryable server error.
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Rpc {
+                transient: true,
+                ..
+            }
+        )
+    }
 }
 
 /// `stopReason` of `session/prompt` (handling in design §5.6).
@@ -175,14 +204,26 @@ enum Outgoing {
     Close,
 }
 
-/// Result of one of our requests: `Err((code, message))` for a JSON-RPC
-/// error. A dropped sender means the harness exited.
+/// Our answer to a request of the harness: `Err((code, message))` for a
+/// JSON-RPC error.
 type Reply = Result<Value, (i64, String)>;
+
+/// A JSON-RPC error answer to one of our requests.
+#[derive(Debug)]
+struct RpcFailure {
+    code: i64,
+    message: String,
+    /// kiro marks retryable server errors with `data.retryErrorType: TRANSIENT`.
+    transient: bool,
+}
+
+/// Result of one of our requests. A dropped sender means the harness exited.
+type Answer = Result<Value, RpcFailure>;
 
 /// State shared by the client, the stdout reader and request handlers.
 struct Shared {
     out: mpsc::UnboundedSender<Outgoing>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
     next_id: AtomicU64,
     events: mpsc::Sender<CodexEventUpdate>,
     pid: String,
@@ -210,7 +251,7 @@ impl Shared {
         let _ = self.out.send(Outgoing::Line(msg.to_string()));
     }
 
-    fn request(&self, method: &str, params: Value) -> oneshot::Receiver<Reply> {
+    fn request(&self, method: &str, params: Value) -> oneshot::Receiver<Answer> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         if !self.exited.load(Ordering::SeqCst) {
@@ -228,15 +269,21 @@ impl Shared {
             return;
         };
         let reply = match msg.get("error") {
-            Some(err) => Err((
-                err.get("code")
+            Some(err) => Err(RpcFailure {
+                code: err
+                    .get("code")
                     .and_then(Value::as_i64)
                     .unwrap_or(SERVER_ERROR),
-                err.get("message")
+                message: err
+                    .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown error")
                     .to_string(),
-            )),
+                transient: err
+                    .pointer("/data/retryErrorType")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("transient")),
+            }),
             None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
         };
         let _ = tx.send(reply);
@@ -656,14 +703,15 @@ impl AcpClient {
     async fn reply(
         &mut self,
         method: &str,
-        reply: Result<Reply, oneshot::error::RecvError>,
+        reply: Result<Answer, oneshot::error::RecvError>,
     ) -> Result<Value, AcpError> {
         match reply {
             Ok(Ok(v)) => Ok(v),
-            Ok(Err((code, message))) => Err(AcpError::Rpc {
+            Ok(Err(f)) => Err(AcpError::Rpc {
                 method: method.to_string(),
-                code,
-                message,
+                code: f.code,
+                message: f.message,
+                transient: f.transient,
             }),
             Err(_) => Err(self.exit_error().await),
         }
@@ -1173,6 +1221,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transient_prompt_errors_are_marked() {
+        let (_fake, opts) = fake(json!({"prompt": [{"error": {
+            "code": -32000,
+            "message": "Your connection was interrupted. Please try again in a moment.",
+            "data": {"errorType": "ServerConnectionResetError", "retryErrorType": "TRANSIENT"}
+        }}]}));
+        let (mut client, _rx) = start(opts).await;
+        let err = client.prompt("go").await.unwrap_err();
+        assert!(err.is_transient(), "{err:?}");
+        assert!(!err.is_login_lost());
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn session_new_error_is_reported() {
         let (fake, opts) =
             fake(json!({"new_error": {"code": -32000, "message": "You are not logged in"}}));
@@ -1183,11 +1245,14 @@ mod tests {
             .err()
             .unwrap();
         match err {
-            AcpError::Rpc {
-                method,
+            ref e @ AcpError::Rpc {
+                ref method,
                 code,
-                message,
+                ref message,
+                transient,
             } => {
+                assert!(!transient);
+                assert!(e.is_login_lost());
                 assert_eq!(method, "session/new");
                 assert_eq!(code, -32000);
                 assert!(message.contains("not logged in"));
@@ -1251,12 +1316,17 @@ mod tests {
             .unwrap()["msg"]
             .as_i64()
             .unwrap() as i32;
-        // SAFETY: signal 0 only checks for existence.
-        assert_ne!(
-            unsafe { libc::kill(spawned, 0) },
-            0,
-            "harness child survived"
-        );
+        let mut alive = true;
+        for _ in 0..60 {
+            // SAFETY: signal 0 only checks for existence. A killed child is
+            // briefly a zombie until launchd reaps it.
+            alive = unsafe { libc::kill(spawned, 0) } == 0;
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!alive, "harness child survived");
         assert!(!ws.join(RUN_REGISTRY_PATH).exists());
     }
 

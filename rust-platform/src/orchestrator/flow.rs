@@ -1,0 +1,587 @@
+//! Requirement-flow policy of the orchestrator (design §3.1–§3.4, §5.6).
+//!
+//! Active only when a [`FlowContext`] is set (GitLab). Without it the
+//! orchestrator keeps its generic tracker behaviour.
+//!
+//! - Admission before every dispatch: stage, `symphony/blocked` and
+//!   `symphony/failed`, `Todo` → `In Progress`.
+//! - After every run: failure counting per stage group, transient retries,
+//!   login loss, continuation.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde::Serialize;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use super::retry::{compute_retry_delay, release_claim, schedule_retry, RetrySchedule};
+use super::scheduler::{is_active_state, is_terminal_state};
+use super::Orchestrator;
+use crate::agent::runner::{AgentIssue, RunOutcome, RunReport};
+use crate::flow::{FlowApi, IssueStateStore};
+use crate::models::{normalize_state, CancelReason, CodexEventUpdate, Issue, RetryKind};
+use crate::stage::{Stage, StageGroup, LABEL_BLOCKED, LABEL_FAILED};
+
+/// Comment marker of Symphony's failure notice.
+pub const FAILED_MARKER: &str = "<!-- symphony:failed";
+
+/// Tunables of the flow (design §5.2, §5.6).
+#[derive(Debug, Clone)]
+pub struct FlowSettings {
+    pub max_consecutive_failures: u32,
+    pub max_no_progress_runs: u32,
+    /// Continuation delay after 0, 1 and 2+ runs without progress.
+    pub continuation_delays_ms: [u64; 3],
+    /// Run while dispatch is paused for a lost login.
+    pub login_check_command: String,
+    pub login_check_interval: Duration,
+    /// Environment of the login check (same as the harness).
+    pub login_check_env: Vec<(String, String)>,
+}
+
+impl Default for FlowSettings {
+    fn default() -> Self {
+        Self {
+            max_consecutive_failures: 3,
+            max_no_progress_runs: 3,
+            continuation_delays_ms: [1_000, 30_000, 120_000],
+            login_check_command: "kiro-cli whoami".to_string(),
+            login_check_interval: Duration::from_secs(300),
+            login_check_env: Vec::new(),
+        }
+    }
+}
+
+/// Everything the flow needs besides the tracker.
+pub struct FlowContext {
+    pub api: Arc<dyn FlowApi>,
+    pub store: Arc<IssueStateStore>,
+    pub settings: FlowSettings,
+}
+
+/// One run to start (the harness worker or a test double).
+pub struct LaunchRequest {
+    pub issue: AgentIssue,
+    pub attempt: Option<u32>,
+    pub stage: Option<Stage>,
+    pub cancel: CancellationToken,
+    pub events: mpsc::Sender<CodexEventUpdate>,
+}
+
+/// Starts runs. Production uses `AgentRunner`; tests script outcomes.
+#[async_trait]
+pub trait RunLauncher: Send + Sync {
+    async fn launch(&self, req: LaunchRequest) -> RunReport;
+}
+
+/// Something people should look at (shown in the web inbox).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Alert {
+    /// Empty for system-wide alerts.
+    pub issue_id: String,
+    pub kind: String,
+    pub message: String,
+    pub since: String,
+}
+
+/// Decision taken before a dispatch.
+#[derive(Debug)]
+pub(super) enum Admission {
+    /// Start a harness run for this issue (state updated, e.g. Todo → In Progress).
+    Run(Box<Issue>, Option<Stage>),
+    /// Not dispatchable now; leave it alone until it changes.
+    Skip(String),
+    /// Temporarily impossible (GitLab trouble, paused); try again later.
+    Hold(String),
+}
+
+fn iid_of(issue_id: &str) -> Option<u64> {
+    issue_id.trim_start_matches('#').parse().ok()
+}
+
+impl Orchestrator {
+    /// Enable the requirement flow (GitLab).
+    pub fn set_flow(&mut self, flow: Arc<FlowContext>) {
+        self.flow = Some(flow);
+    }
+
+    /// Replace how runs are started (tests).
+    pub fn set_launcher(&mut self, launcher: Arc<dyn RunLauncher>) {
+        self.launcher = Some(launcher);
+    }
+
+    pub(super) fn set_alert(&mut self, issue_id: &str, kind: &str, message: String) {
+        let key = (issue_id.to_string(), kind.to_string());
+        let since = self
+            .alerts
+            .get(&key)
+            .map(|a| a.since.clone())
+            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+        self.alerts.insert(
+            key,
+            Alert {
+                issue_id: issue_id.to_string(),
+                kind: kind.to_string(),
+                message,
+                since,
+            },
+        );
+    }
+
+    pub(super) fn clear_alert(&mut self, issue_id: &str, kind: &str) {
+        self.alerts
+            .remove(&(issue_id.to_string(), kind.to_string()));
+    }
+
+    pub(super) fn alert_rows(&self) -> Vec<Alert> {
+        self.alerts.values().cloned().collect()
+    }
+
+    /// Admission check before a dispatch (design §3.1, §3.4).
+    pub(super) async fn admit(&mut self, issue: &Issue) -> Admission {
+        let Some(flow) = self.flow.clone() else {
+            return Admission::Run(Box::new(issue.clone()), None);
+        };
+        if let Some(reason) = &self.dispatch_paused {
+            return Admission::Hold(format!("dispatch paused: {reason}"));
+        }
+        let Some(iid) = iid_of(&issue.id) else {
+            return Admission::Skip(format!("not a GitLab issue id: {}", issue.id));
+        };
+        let fresh = match flow.api.issue(iid).await {
+            Ok(i) => i,
+            Err(e) => return Admission::Hold(e.to_string()),
+        };
+        if fresh.closed {
+            return Admission::Skip("issue is closed".into());
+        }
+        let stages = Stage::all_in_labels(&fresh.labels);
+        if stages.len() > 1 {
+            let labels: Vec<&str> = stages.iter().map(|s| s.label()).collect();
+            self.set_alert(
+                &issue.id,
+                "label_conflict",
+                format!(
+                    "{} carries several stage labels ({}); handled as {}",
+                    issue.identifier,
+                    labels.join(", "),
+                    stages[0].label()
+                ),
+            );
+        } else {
+            self.clear_alert(&issue.id, "label_conflict");
+        }
+        let Some(stage) = fresh.stage() else {
+            return Admission::Skip("no stage label".into());
+        };
+        if !stage.is_harness() && stage != Stage::Merging {
+            return Admission::Skip(format!("{} waits for people", stage.label()));
+        }
+
+        // Failure budget (design §5.6).
+        let record = flow.store.load(&issue.id);
+        if fresh.has_label(LABEL_FAILED) {
+            if !record.failed_label_set {
+                flow.store.update(&issue.id, |r| r.failed_label_set = true);
+            }
+            return Admission::Skip("symphony/failed".into());
+        }
+        if record.failed_label_set {
+            tracing::info!(issue_id = %issue.id, "symphony/failed was removed; failure counters reset");
+            flow.store.update(&issue.id, |r| r.reset_failures());
+        } else if let Some(group) = stage.group() {
+            if record.failures(group) >= flow.settings.max_consecutive_failures {
+                // Labelling failed earlier; try again.
+                self.mark_failed(&flow, iid, &issue.id, group).await;
+                return Admission::Skip("failure budget exhausted".into());
+            }
+        }
+
+        if fresh.has_label(LABEL_BLOCKED) {
+            return Admission::Skip("symphony/blocked".into());
+        }
+
+        if stage == Stage::Merging {
+            // The merger handles Merging; never a harness run.
+            return Admission::Skip("Merging is handled by the merger".into());
+        }
+
+        let mut admitted = issue.clone();
+        let mut run_stage = stage;
+        if stage == Stage::Todo {
+            if let Err(e) = flow.api.set_stage(iid, Stage::InProgress).await {
+                return Admission::Hold(format!("Todo -> In Progress failed: {e}"));
+            }
+            run_stage = Stage::InProgress;
+        }
+        admitted.state = normalize_state(run_stage.label());
+        admitted.labels = fresh.labels.iter().map(|l| l.to_lowercase()).collect();
+        Admission::Run(Box::new(admitted), Some(run_stage))
+    }
+
+    /// Put `symphony/failed` on the issue with a comment (design §3.1, §5.6).
+    async fn mark_failed(
+        &mut self,
+        flow: &FlowContext,
+        iid: u64,
+        issue_id: &str,
+        group: StageGroup,
+    ) {
+        let record = flow.store.load(issue_id);
+        let count = record.failures(group);
+        let reason = record.last_reason(group).unwrap_or("unknown").to_string();
+        let body = format!(
+            "{FAILED_MARKER} group={} count={count} -->\n\
+             Symphony 停止派发：{} 阶段组连续失败 {count} 次。最近一次失败：{reason}\n\n\
+             在收件箱中重试、退回或取消；去掉 `{LABEL_FAILED}` 也会清零计数并重新派发。",
+            group.as_str(),
+            group.as_str(),
+        );
+        match flow.api.add_labels(iid, &[LABEL_FAILED]).await {
+            Ok(()) => {
+                if let Err(e) = flow.api.comment(iid, &body).await {
+                    tracing::warn!(issue_id, error = %e, "failed to post the failure comment");
+                }
+                flow.store.update(issue_id, |r| r.failed_label_set = true);
+                tracing::warn!(
+                    issue_id,
+                    group = group.as_str(),
+                    count,
+                    "stage group failed; symphony/failed added"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(issue_id, error = %e, "failed to add symphony/failed; retrying on the next poll");
+            }
+        }
+    }
+
+    /// Count a failure; returns true when the budget is now exhausted.
+    pub(super) async fn count_failure(
+        &mut self,
+        flow: &FlowContext,
+        issue_id: &str,
+        group: StageGroup,
+        reason: &str,
+    ) -> bool {
+        let rec = flow.store.update(issue_id, |r| {
+            r.add_failure(group, reason);
+        });
+        let count = rec.failures(group);
+        tracing::warn!(
+            issue_id,
+            group = group.as_str(),
+            count,
+            reason,
+            "run failed"
+        );
+        if count >= flow.settings.max_consecutive_failures {
+            if let Some(iid) = iid_of(issue_id) {
+                self.mark_failed(flow, iid, issue_id, group).await;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Stop all dispatch until the login works again (design §5.6).
+    pub(super) fn pause_dispatch(&mut self, reason: &str) {
+        if self.dispatch_paused.is_none() {
+            tracing::error!(reason, "kiro-cli login lost; pausing all dispatch");
+        }
+        self.dispatch_paused = Some(reason.to_string());
+        self.set_alert(
+            "",
+            "login_lost",
+            format!("kiro-cli 登录失效，已停止全部派发：{reason}"),
+        );
+        for entry in self.state.running.values_mut() {
+            if entry.cancel_sent_at.is_none() {
+                entry.cancel_token.cancel();
+                entry.cancel_sent_at = Some(Instant::now());
+                entry.cancel_reason = Some(CancelReason::LoginLost);
+            }
+        }
+        self.last_login_probe = Some(Instant::now());
+    }
+
+    pub(super) fn resume_dispatch(&mut self, why: &str) {
+        if self.dispatch_paused.take().is_some() {
+            tracing::info!(why, "resuming dispatch");
+            self.clear_alert("", "login_lost");
+            self.tick_timer = Some(super::scheduler::schedule_immediate_tick(&self.event_tx));
+        }
+    }
+
+    /// Start the periodic login check while paused.
+    pub(super) fn maybe_probe_login(&mut self) {
+        let Some(flow) = self.flow.clone() else {
+            return;
+        };
+        if self.dispatch_paused.is_none() || self.login_probe_running {
+            return;
+        }
+        if self
+            .last_login_probe
+            .is_some_and(|t| t.elapsed() < flow.settings.login_check_interval)
+        {
+            return;
+        }
+        self.login_probe_running = true;
+        self.last_login_probe = Some(Instant::now());
+        let tx = self.event_tx.clone();
+        let cmd = flow.settings.login_check_command.clone();
+        let env = flow.settings.login_check_env.clone();
+        tokio::spawn(async move {
+            let mut c = if env.is_empty() {
+                crate::proxy::proxy_command("bash")
+            } else {
+                crate::proxy::proxy_command_with_env("bash", &env)
+            };
+            c.args(["-lc", &cmd])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            let ok = matches!(
+                tokio::time::timeout(Duration::from_secs(60), c.status()).await,
+                Ok(Ok(s)) if s.success()
+            );
+            let _ = tx
+                .send(crate::models::OrchestratorEvent::LoginProbe { ok })
+                .await;
+        });
+    }
+
+    pub(super) fn on_login_probe(&mut self, ok: bool) {
+        self.login_probe_running = false;
+        if ok {
+            self.resume_dispatch("login check succeeded");
+        } else {
+            tracing::warn!("login check failed; dispatch stays paused");
+        }
+    }
+
+    /// Handle the end of a run (design §5.6).
+    pub(super) async fn on_worker_report(&mut self, issue_id: &str, report: RunReport) {
+        let Some(entry) = self.state.running.remove(issue_id) else {
+            return;
+        };
+        self.state.codex_totals.add_runtime(entry.started_at);
+        if let Some(workspace_mgr) = &self.workspace_mgr {
+            if let Err(e) = workspace_mgr.delete_lock_sidecar(issue_id).await {
+                tracing::warn!(issue_id, error = %e, "failed to delete worker lock sidecar");
+            }
+        }
+        let Some(flow) = self.flow.clone() else {
+            match report.outcome {
+                RunOutcome::Finished => {
+                    self.continue_or_release(issue_id, &entry.identifier, 1_000)
+                        .await
+                }
+                RunOutcome::Failed(e) | RunOutcome::Transient(e) | RunOutcome::LoginLost(e) => self
+                    .schedule_failure_retry(issue_id, &entry.identifier, entry.retry_attempt, &e),
+                RunOutcome::Cancelled => self.schedule_failure_retry(
+                    issue_id,
+                    &entry.identifier,
+                    entry.retry_attempt,
+                    "agent run cancelled",
+                ),
+            }
+            return;
+        };
+        self.state
+            .completed
+            .insert(issue_id.to_string(), Instant::now());
+        let identifier = entry.identifier.clone();
+        let group = entry.stage.and_then(|s| s.group());
+
+        if let RunOutcome::LoginLost(reason) = &report.outcome {
+            self.pause_dispatch(reason);
+            release_claim(&mut self.state, issue_id);
+            return;
+        }
+        if entry.cancel_reason == Some(CancelReason::LoginLost) {
+            release_claim(&mut self.state, issue_id);
+            return;
+        }
+
+        // Counted failures of this run.
+        let mut failures: Vec<String> = Vec::new();
+        for cmd in &report.timed_out_commands {
+            let rec = flow.store.load(issue_id);
+            if rec.last_timed_out_command.as_deref() == Some(cmd.as_str()) {
+                failures.push(format!(
+                    "terminal command hit the runtime limit twice: {cmd}"
+                ));
+                flow.store
+                    .update(issue_id, |r| r.last_timed_out_command = None);
+            } else {
+                let cmd = cmd.clone();
+                flow.store
+                    .update(issue_id, |r| r.last_timed_out_command = Some(cmd));
+            }
+        }
+        let mut transient = None;
+        match &report.outcome {
+            RunOutcome::Cancelled if entry.cancel_reason == Some(CancelReason::Stall) => {
+                failures.push(format!(
+                    "no activity for {} ms (stall)",
+                    self.stall_timeout_ms
+                ));
+            }
+            RunOutcome::Failed(reason) => failures.push(reason.clone()),
+            RunOutcome::Transient(reason) => transient = Some(reason.clone()),
+            _ => {}
+        }
+
+        let mut exhausted = false;
+        if let Some(group) = group {
+            for reason in &failures {
+                exhausted |= self.count_failure(&flow, issue_id, group, reason).await;
+            }
+        }
+        if exhausted || entry.cancel_reason == Some(CancelReason::StateChanged) {
+            release_claim(&mut self.state, issue_id);
+            return;
+        }
+        if let Some(reason) = failures.first().or(transient.as_ref()) {
+            let reason = reason.clone();
+            self.schedule_failure_retry(issue_id, &identifier, entry.retry_attempt, &reason);
+            return;
+        }
+        if report.outcome != RunOutcome::Finished {
+            // Cancelled for another reason (shutdown): nothing to continue.
+            release_claim(&mut self.state, issue_id);
+            return;
+        }
+        let streak = flow.store.load(issue_id).no_progress_streak as usize;
+        let delays = flow.settings.continuation_delays_ms;
+        let delay = delays[streak.min(delays.len() - 1)];
+        self.continue_or_release(issue_id, &identifier, delay).await;
+    }
+
+    pub(super) fn schedule_failure_retry(
+        &mut self,
+        issue_id: &str,
+        identifier: &str,
+        previous_attempt: Option<u32>,
+        error: &str,
+    ) {
+        let attempt = previous_attempt.unwrap_or(0) + 1;
+        tracing::warn!(
+            issue_id,
+            identifier,
+            error,
+            attempt,
+            "scheduling failure retry"
+        );
+        let delay = compute_retry_delay(attempt, &RetryKind::Failure, self.max_retry_backoff_ms);
+        schedule_retry(
+            &mut self.state,
+            RetrySchedule::new(
+                issue_id,
+                identifier,
+                attempt,
+                RetryKind::Failure,
+                delay,
+                Some(error.to_string()),
+            ),
+            &self.event_tx,
+        );
+    }
+
+    /// After a normal end: schedule a continuation while the issue stays in
+    /// a dispatch state, otherwise release it (design §5.3).
+    pub(super) async fn continue_or_release(
+        &mut self,
+        issue_id: &str,
+        identifier: &str,
+        delay_ms: u64,
+    ) {
+        let Some(tracker) = self.tracker.clone() else {
+            release_claim(&mut self.state, issue_id);
+            return;
+        };
+        let fresh = match tracker
+            .fetch_issue_states_by_ids(&[issue_id.to_string()])
+            .await
+        {
+            Ok(issues) => issues.into_iter().find(|i| i.id == issue_id),
+            Err(e) => {
+                tracing::warn!(issue_id, error = %e, "revalidation after run failed; not continuing");
+                release_claim(&mut self.state, issue_id);
+                return;
+            }
+        };
+        let Some(fresh) = fresh else {
+            release_claim(&mut self.state, issue_id);
+            return;
+        };
+        if is_terminal_state(&fresh.state, &self.dispatch_config.terminal_states) {
+            if let Some(workspace_mgr) = &self.workspace_mgr {
+                if let Err(e) = workspace_mgr
+                    .write_terminal_marker_at(
+                        issue_id,
+                        identifier,
+                        &fresh.state,
+                        chrono::Utc::now(),
+                    )
+                    .await
+                {
+                    tracing::warn!(issue_id, error = %e, "failed to mark workspace for GC");
+                }
+            }
+            release_claim(&mut self.state, issue_id);
+            return;
+        }
+        let parked = fresh
+            .labels
+            .iter()
+            .any(|l| l == LABEL_BLOCKED || l == LABEL_FAILED);
+        if parked || !is_active_state(&fresh.state, &self.dispatch_config.active_states) {
+            release_claim(&mut self.state, issue_id);
+            return;
+        }
+        if self.flow.is_some() && Stage::parse(&fresh.state).is_some_and(|s| !s.is_harness()) {
+            // Merging and waiting stages are not harness work.
+            release_claim(&mut self.state, issue_id);
+            return;
+        }
+        tracing::info!(issue_id, identifier, delay_ms, "scheduling continuation");
+        schedule_retry(
+            &mut self.state,
+            RetrySchedule::new(
+                issue_id,
+                identifier,
+                1,
+                RetryKind::Continuation,
+                delay_ms,
+                None,
+            ),
+            &self.event_tx,
+        );
+    }
+}
+
+/// Alerts keyed by (issue id, kind).
+pub(super) type AlertMap = BTreeMap<(String, String), Alert>;
+
+/// Mark a running entry as cancelled by Symphony.
+pub(super) fn cancel_entry(entry: &mut crate::models::RunningEntry, reason: CancelReason) {
+    if entry.cancel_sent_at.is_none() {
+        entry.cancel_token.cancel();
+        entry.cancel_sent_at = Some(Instant::now());
+        entry.cancel_reason = Some(reason);
+    }
+}
+
+/// Labels that stop a running issue (design §11: closed, non-dispatch, blocked).
+pub(super) fn parked(labels: &[String]) -> bool {
+    labels
+        .iter()
+        .any(|l| l == LABEL_BLOCKED || l == LABEL_FAILED)
+}

@@ -41,6 +41,12 @@ struct GitlabIssue {
     web_url: String,
     labels: Vec<String>,
     assignee: Option<GitlabUser>,
+    /// `opened` or `closed`.
+    #[serde(default)]
+    state: String,
+    /// `issue`, `incident`, `task`, ... (missing on old GitLab versions).
+    #[serde(default)]
+    issue_type: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -145,7 +151,20 @@ impl GitlabAdapter {
 
     /// Parse a GitLab API issue response into our standardized Issue type.
     fn parse_issue(&self, gi: GitlabIssue) -> Issue {
-        let workflow_state = self.detect_workflow_state(&gi.labels);
+        let closed = gi.state.eq_ignore_ascii_case("closed");
+        let parent = gi
+            .issue_type
+            .as_deref()
+            .is_none_or(|t| t.eq_ignore_ascii_case("issue"));
+        let workflow_state = if closed {
+            // Closed is terminal whatever labels remain (design §3.1).
+            Some(self.inferred_closed_issue_state())
+        } else if parent {
+            self.detect_workflow_state(&gi.labels)
+        } else {
+            // Child Tasks are managed by the agent, never dispatched (S1).
+            None
+        };
         let branch_name = format!("issue-{}", gi.iid);
 
         Issue {
@@ -156,6 +175,7 @@ impl GitlabAdapter {
             url: gi.web_url,
             assignee: gi.assignee.map(|a| a.username),
             workflow_state,
+            closed,
             branch_name,
             priority: None,
             labels: gi.labels,
@@ -171,15 +191,34 @@ impl GitlabAdapter {
 
     /// Detect the current workflow state key from an issue's labels.
     ///
-    /// Scans the workflow states map and returns the first matching state key.
+    /// Several stage labels resolve by the fixed stage priority (design
+    /// §3.1); other configured states are tried in key order, so the result
+    /// never depends on map iteration order.
     fn detect_workflow_state(&self, labels: &[String]) -> Option<String> {
         let config = self.http.config();
-        for (state_key, label_name) in &config.workflow.states {
-            if labels.contains(label_name) {
-                return Some(state_key.clone());
+        if let Some(stage) = crate::stage::Stage::from_labels(labels) {
+            let key = crate::stage::normalize(stage.label());
+            if config.workflow.states.contains_key(&key) {
+                return Some(key);
             }
         }
-        None
+        let mut keys: Vec<&String> = config.workflow.states.keys().collect();
+        keys.sort();
+        keys.into_iter()
+            .find(|k| labels.contains(&config.workflow.states[*k]))
+            .cloned()
+    }
+
+    /// State key used for closed issues: `closed`/`done` when configured as
+    /// terminal, otherwise the first terminal state.
+    fn inferred_closed_issue_state(&self) -> String {
+        let terminal = &self.http.config().workflow.terminal_states;
+        ["closed", "done"]
+            .into_iter()
+            .find(|c| terminal.iter().any(|s| crate::stage::normalize(s) == *c))
+            .map(str::to_string)
+            .or_else(|| terminal.first().map(|s| crate::stage::normalize(s)))
+            .unwrap_or_else(|| "closed".to_string())
     }
 
     /// Extract all workflow labels currently on an issue.
@@ -314,7 +353,12 @@ impl Platform for GitlabAdapter {
         let mut all_issues = Vec::new();
 
         for label in &filter_labels {
-            let params: Vec<(&str, &str)> = vec![("labels", label), ("state", "opened")];
+            // Only parent issues: child Tasks carry status labels of their own (S1).
+            let params: Vec<(&str, &str)> = vec![
+                ("labels", label),
+                ("state", "opened"),
+                ("issue_type", "issue"),
+            ];
             let gitlab_issues: Vec<GitlabIssue> = self.http.get_all_pages(&path, &params).await?;
             for gi in gitlab_issues {
                 if seen.insert(gi.iid) {
