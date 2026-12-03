@@ -9,8 +9,11 @@
 
 pub mod anchor;
 pub mod gitlab;
+pub mod inbox;
 pub mod internal;
+pub mod runs;
 pub mod context;
+pub mod detail;
 pub mod gates;
 pub mod store;
 pub mod template;

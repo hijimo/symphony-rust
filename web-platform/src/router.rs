@@ -322,6 +322,19 @@ pub fn create_router_with_static_dir(state: AppState, static_dir: Option<PathBuf
         )
         // Requirement flow carried by GitLab issues (harness refactor §3, §4).
         .route(
+            "/api/projects/{id}/requirements",
+            get(requirements::list),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}",
+            get(requirements::detail),
+        )
+        .route(
+            "/api/projects/{id}/resume-dispatch",
+            post(requirements::resume_dispatch),
+        )
+        .route("/api/inbox", get(requirements::inbox))
+        .route(
             "/api/projects/{id}/requirements/{iid}/review",
             get(requirements::review),
         )

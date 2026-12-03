@@ -188,3 +188,67 @@ pub async fn answer(
     let ctx = Ctx::new(&state, &claims, project_id).await?;
     ok(gates::answer(&ctx, iid, &b.answer).await?)
 }
+
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    pub state: Option<String>,
+}
+
+/// `GET /api/projects/{id}/requirements?state=opened|closed`
+pub async fn list(
+    State(state): State<AppState>,
+    claims: axum::Extension<Claims>,
+    Path(project_id): Path<i64>,
+    axum::extract::Query(q): axum::extract::Query<ListQuery>,
+) -> ApiResult {
+    let ctx = Ctx::new(&state, &claims, project_id).await?;
+    ok(crate::sdlc::requirement::detail::list(&ctx, q.state.as_deref()).await?)
+}
+
+/// `GET /api/projects/{id}/requirements/{iid}`
+pub async fn detail(
+    State(state): State<AppState>,
+    claims: axum::Extension<Claims>,
+    Path((project_id, iid)): Path<(i64, u64)>,
+) -> ApiResult {
+    let ctx = Ctx::new(&state, &claims, project_id).await?;
+    ok(crate::sdlc::requirement::detail::detail(&ctx, iid).await?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxQuery {
+    pub project_id: Option<i64>,
+}
+
+/// `GET /api/inbox?projectId=`
+pub async fn inbox(
+    State(state): State<AppState>,
+    claims: axum::Extension<Claims>,
+    axum::extract::Query(q): axum::extract::Query<InboxQuery>,
+) -> ApiResult {
+    ok(crate::sdlc::requirement::inbox::inbox(&state, &claims, q.project_id).await?)
+}
+
+/// `POST /api/projects/{id}/resume-dispatch`: the inbox's "恢复" after the
+/// kiro-cli login was fixed (appendix D.3). Project owners only.
+pub async fn resume_dispatch(
+    State(state): State<AppState>,
+    claims: axum::Extension<Claims>,
+    Path(project_id): Path<i64>,
+) -> ApiResult {
+    crate::middleware::project_access::require_project_owner(&claims, project_id, &state.repo)
+        .await?;
+    let port = crate::services::runtime_state::RuntimeStateCache::dev_port(
+        &state.process_manager,
+        project_id,
+    )
+    .ok_or_else(|| WebPlatformError::Conflict("项目的 Symphony 服务没有运行".into()))?;
+    state
+        .runtime_state
+        .resume(port)
+        .await
+        .map_err(|e| WebPlatformError::ExternalService(format!("恢复派发失败：{e}")))?;
+    ok(serde_json::json!({"resumed": true}))
+}

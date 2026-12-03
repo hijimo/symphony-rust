@@ -299,6 +299,7 @@ async fn main() {
     ));
     // Monthly architecture audit issues (design §8.3).
     tokio::spawn(web_platform::sdlc::symphony_issues::run(state.clone()));
+    tokio::spawn(web_platform::sdlc::requirement::inbox::run(state.clone()));
 
     let app = create_router_with_static_dir(state, static_dir)
         .layer(cors)

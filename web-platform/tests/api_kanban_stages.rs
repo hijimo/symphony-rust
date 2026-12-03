@@ -61,8 +61,13 @@ async fn implementation_cards_show_ai_running_and_review_wait() {
                 started_at: "2026-11-13T09:00:00Z".into(),
                 last_event_at: None,
                 tokens: RuntimeTokens::default(),
+                credit_used: 0.0,
+                current_command: None,
+                last_message: None,
             }],
             retrying: vec![],
+            dispatch_paused: None,
+            alerts: vec![],
         },
     );
 

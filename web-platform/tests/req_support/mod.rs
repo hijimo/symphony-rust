@@ -120,6 +120,8 @@ pub struct FakeGitLab {
     pub failing: Mutex<Vec<String>>,
     clock: AtomicU64,
     next_note: AtomicU64,
+    /// Time of the first write; each write is 10 s later.
+    pub clock_base: Mutex<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Default for FakeGitLab {
@@ -144,6 +146,11 @@ impl Default for FakeGitLab {
             failing: Mutex::default(),
             clock: AtomicU64::new(0),
             next_note: AtomicU64::new(100),
+            clock_base: Mutex::new(
+                chrono::DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&chrono::Utc),
+            ),
         }
     }
 }
@@ -156,11 +163,8 @@ impl FakeGitLab {
     /// Next timestamp; every write gets a later one.
     pub fn tick(&self) -> String {
         let n = self.clock.fetch_add(1, Ordering::SeqCst);
-        let t = chrono::DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z").unwrap()
-            + chrono::Duration::seconds(n as i64 * 10);
-        t.with_timezone(&chrono::Utc)
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string()
+        let t = *self.clock_base.lock().unwrap() + chrono::Duration::seconds(n as i64 * 10);
+        t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
     }
 
     pub fn add_issue(&self, title: &str, description: &str, labels: &[&str]) -> u64 {
@@ -203,6 +207,16 @@ impl FakeGitLab {
             t.state = "closed".into();
         }
         iid
+    }
+
+    /// Later writes happen from `t` on (e.g. now, for fresh label events).
+    pub fn start_clock_at(&self, t: chrono::DateTime<chrono::Utc>) {
+        *self.clock_base.lock().unwrap() = t;
+        self.clock.store(0, Ordering::SeqCst);
+    }
+
+    pub fn close(&self, iid: u64) {
+        self.issues.lock().unwrap().get_mut(&iid).unwrap().state = "closed".into();
     }
 
     pub fn issue(&self, iid: u64) -> FIssue {
@@ -818,6 +832,52 @@ pub async fn spawn_fake_llm(llm: Arc<FakeLlm>) -> String {
 
 // ----------------------------------------------------------- test app
 
+/// Notification channel that records what it is asked to send.
+#[derive(Default)]
+pub struct Notifications(pub Mutex<Vec<web_platform::notification::AlertEvent>>);
+
+impl Notifications {
+    pub fn all(&self) -> Vec<web_platform::notification::AlertEvent> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl web_platform::notification::NotificationChannel for Notifications {
+    fn channel_type(&self) -> &str {
+        "test"
+    }
+    fn channel_id(&self) -> &str {
+        "test"
+    }
+    async fn send(
+        &self,
+        alert: &web_platform::notification::AlertEvent,
+    ) -> Result<web_platform::notification::NotificationResult, web_platform::notification::NotificationError>
+    {
+        self.0.lock().unwrap().push(alert.clone());
+        Ok(web_platform::notification::NotificationResult {
+            channel_id: "test".into(),
+            channel_type: "test".into(),
+            success: true,
+            error_message: None,
+            response_time_ms: 0,
+            sent_at: chrono::Utc::now(),
+        })
+    }
+    async fn send_test(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<web_platform::notification::NotificationResult, web_platform::notification::NotificationError>
+    {
+        unreachable!()
+    }
+    async fn health_check(&self) -> bool {
+        true
+    }
+}
+
 pub struct ReqApp {
     pub addr: String,
     pub client: Client,
@@ -832,6 +892,7 @@ pub struct ReqApp {
     pub admin_id: i64,
     pub dir: TempDir,
     pub runtime: Arc<web_platform::services::runtime_state::RuntimeStateCache>,
+    pub notifications: Arc<Notifications>,
 }
 
 impl ReqApp {
@@ -880,6 +941,16 @@ impl ReqApp {
                 global_rate_limit_per_minute: 1000,
             },
         );
+        let notifications = Arc::new(Notifications::default());
+        let dispatcher = Arc::new(web_platform::notification::NotificationDispatcher::new());
+        dispatcher
+            .add_channel(
+                notifications.clone(),
+                vec!["critical".into(), "warning".into(), "info".into()],
+                true,
+            )
+            .await;
+        let (alert_tx, _alert_rx) = tokio::sync::mpsc::channel(1);
         let state = AppState {
             sdlc,
             repo: repo.clone(),
@@ -894,7 +965,7 @@ impl ReqApp {
             concurrency_manager: Arc::new(ConcurrencyManager::new(10)),
             symphony_bin: "/usr/bin/false".into(),
             workspace_root: workspace_root.to_string_lossy().to_string(),
-            alert_manager: None,
+            alert_manager: Some(web_platform::AlertManager::new(dispatcher, alert_tx)),
             platform_host_semaphores: Arc::new(PlatformHostSemaphores::new(5)),
             runtime_state: runtime.clone(),
         };
@@ -932,6 +1003,7 @@ impl ReqApp {
             admin_id: admin.id,
             dir,
             runtime,
+            notifications,
         }
     }
 

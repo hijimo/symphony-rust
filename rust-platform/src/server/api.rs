@@ -98,6 +98,8 @@ pub struct RunningRow {
     pub tokens: TokensJson,
     /// Credits the harness used in this run so far.
     pub credit_used: f64,
+    /// Terminal command the harness is running now, if any (redacted).
+    pub current_command: Option<String>,
 }
 
 /// A single retry queue row in the state response.
@@ -452,6 +454,7 @@ mod tests {
                     total_tokens: 2000,
                 },
                 credit_used: 1.5,
+                current_command: Some("cargo test".into()),
             }],
             retrying: vec![],
             codex_totals: CodexTotalsJson {

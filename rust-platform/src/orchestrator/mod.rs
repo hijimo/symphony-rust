@@ -859,6 +859,19 @@ impl Orchestrator {
             }
 
             if let Some(event_type) = &update.event_type {
+                match event_type.as_str() {
+                    "terminal/create" => {
+                        entry.session.current_command = update
+                            .message
+                            .as_deref()
+                            .map(|m| {
+                                let env: Vec<(String, String)> = std::env::vars().collect();
+                                crate::agent::run_record::Redactor::from_env(&env).redact(m)
+                            });
+                    }
+                    "terminal/exit" | "turn_completion" => entry.session.current_command = None,
+                    _ => {}
+                }
                 entry.session.last_codex_event = Some(event_type.clone());
             }
             if let Some(msg) = &update.message {
@@ -1225,6 +1238,7 @@ fn running_row(issue_id: &str, entry: &RunningEntry) -> RunningRow {
             total_tokens: entry.session.codex_total_tokens,
         },
         credit_used: entry.session.credit_used,
+        current_command: entry.session.current_command.clone(),
     }
 }
 
@@ -1526,6 +1540,27 @@ mod tests {
         orch.on_codex_update("1", CodexEventUpdate::default());
         let row = running_row("1", &orch.state.running["1"]);
         assert_eq!(row.credit_used, 0.75);
+
+        // The running terminal command is shown, redacted, until it exits.
+        orch.on_codex_update(
+            "1",
+            CodexEventUpdate {
+                event_type: Some("terminal/create".to_string()),
+                message: Some("curl -H token=glpat-abc123 http://x".to_string()),
+                ..CodexEventUpdate::default()
+            },
+        );
+        let row = running_row("1", &orch.state.running["1"]);
+        let cmd = row.current_command.unwrap();
+        assert!(cmd.starts_with("curl") && !cmd.contains("glpat-abc123"), "{cmd}");
+        orch.on_codex_update(
+            "1",
+            CodexEventUpdate {
+                event_type: Some("terminal/exit".to_string()),
+                ..CodexEventUpdate::default()
+            },
+        );
+        assert!(running_row("1", &orch.state.running["1"]).current_command.is_none());
     }
 
     struct NoopTracker;

@@ -42,11 +42,43 @@ pub struct RunningIssue {
     pub issue_id: String,
     pub issue_identifier: String,
     pub state: String,
+    /// Codex-era field; kiro runs send one prompt per run (design §5.3).
+    #[serde(default)]
     pub turn_count: u32,
     pub started_at: String,
     pub last_event_at: Option<String>,
     #[serde(default)]
     pub tokens: RuntimeTokens,
+    /// Credits the harness used in this run so far (design §5.6).
+    #[serde(default)]
+    pub credit_used: f64,
+    /// Terminal command running now (redacted by rust-platform).
+    #[serde(default)]
+    pub current_command: Option<String>,
+    #[serde(default)]
+    pub last_message: Option<String>,
+}
+
+/// Something people should look at (appendix D.3); `issue_id` empty for
+/// system alerts.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RuntimeAlert {
+    #[serde(default)]
+    pub issue_id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub since: String,
+}
+
+/// A run that ended since the previous poll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedRun {
+    pub project_id: i64,
+    pub instance: Instance,
+    pub port: u16,
+    pub issue_id: String,
 }
 
 /// An issue waiting for a retry (subset of rust-platform `RetryRow`).
@@ -65,6 +97,10 @@ struct StateDto {
     running: Vec<RunningIssue>,
     #[serde(default)]
     retrying: Vec<RetryingIssue>,
+    #[serde(default)]
+    dispatch_paused: Option<String>,
+    #[serde(default)]
+    alerts: Vec<RuntimeAlert>,
 }
 
 /// Last known state of one instance. `stale` means the latest poll failed and
@@ -75,6 +111,9 @@ pub struct RuntimeSnapshot {
     pub stale: bool,
     pub running: Vec<RunningIssue>,
     pub retrying: Vec<RetryingIssue>,
+    /// Why dispatch is paused (lost kiro-cli login).
+    pub dispatch_paused: Option<String>,
+    pub alerts: Vec<RuntimeAlert>,
 }
 
 /// Pick a free port on 127.0.0.1 for a child process.
@@ -126,10 +165,22 @@ impl RuntimeStateCache {
         resp.json::<StateDto>().await.map_err(|e| e.to_string())
     }
 
-    /// Poll one instance. On failure the previous rows are kept and marked stale.
-    pub async fn refresh(&self, project_id: i64, instance: Instance, port: u16) {
+    /// Poll one instance. On failure the previous rows are kept and marked
+    /// stale. Returns the issues whose run ended since the previous poll.
+    pub async fn refresh(&self, project_id: i64, instance: Instance, port: u16) -> Vec<String> {
         match self.fetch(port).await {
             Ok(dto) => {
+                let ended: Vec<String> = self
+                    .get(project_id, instance)
+                    .filter(|prev| !prev.stale)
+                    .map(|prev| {
+                        prev.running
+                            .into_iter()
+                            .map(|r| r.issue_id)
+                            .filter(|id| !dto.running.iter().any(|r| &r.issue_id == id))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 self.entries.insert(
                     (project_id, instance),
                     RuntimeSnapshot {
@@ -137,8 +188,11 @@ impl RuntimeStateCache {
                         stale: false,
                         running: dto.running,
                         retrying: dto.retrying,
+                        dispatch_paused: dto.dispatch_paused,
+                        alerts: dto.alerts,
                     },
                 );
+                ended
             }
             Err(error) => {
                 tracing::debug!(project_id, ?instance, port, %error, "runtime state poll failed");
@@ -150,8 +204,48 @@ impl RuntimeStateCache {
                         stale: true,
                         running: Vec::new(),
                         retrying: Vec::new(),
+                        dispatch_paused: None,
+                        alerts: Vec::new(),
                     });
+                Vec::new()
             }
+        }
+    }
+
+    /// `GET /api/v1/runs?issue=<id>&limit=<n>`: run records, newest first.
+    pub async fn fetch_runs(
+        &self,
+        port: u16,
+        issue_id: &str,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let url = format!("http://127.0.0.1:{port}/api/v1/runs");
+        let resp = self
+            .client
+            .get(&url)
+            .query(&[("issue", issue_id.to_string()), ("limit", limit.to_string())])
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("status {}", resp.status()));
+        }
+        let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        Ok(v["runs"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// `POST /api/v1/resume`: resume dispatch after the login was fixed.
+    pub async fn resume(&self, port: u16) -> Result<(), String> {
+        let resp = self
+            .client
+            .post(format!("http://127.0.0.1:{port}/api/v1/resume"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("status {}", resp.status()))
         }
     }
 
@@ -183,12 +277,13 @@ impl RuntimeStateCache {
 
     /// Poll every active instance that has an API port, drop entries for
     /// instances that are gone, and report per-project agent counts.
+    /// Returns the runs that ended since the previous poll.
     pub async fn poll_once(
         &self,
         pm: &ProcessManager,
         cm: &ConcurrencyManager,
         project_name: impl Fn(i64) -> String,
-    ) {
+    ) -> Vec<FinishedRun> {
         let targets = live_targets(pm);
         let live: HashSet<(i64, Instance)> = targets.iter().map(|(k, _)| *k).collect();
         let stale_projects: HashSet<i64> = self
@@ -202,11 +297,18 @@ impl RuntimeStateCache {
             cm.remove_project(id);
         }
 
-        futures::future::join_all(
-            targets
-                .iter()
-                .map(|((id, inst), port)| self.refresh(*id, *inst, *port)),
-        )
+        let ended = futures::future::join_all(targets.iter().map(|((id, inst), port)| async move {
+            self.refresh(*id, *inst, *port)
+                .await
+                .into_iter()
+                .map(|issue_id| FinishedRun {
+                    project_id: *id,
+                    instance: *inst,
+                    port: *port,
+                    issue_id,
+                })
+                .collect::<Vec<_>>()
+        }))
         .await;
 
         let projects: HashSet<i64> = live.iter().map(|(p, _)| *p).collect();
@@ -223,6 +325,22 @@ impl RuntimeStateCache {
             let queued = snaps.iter().map(|s| s.retrying.len() as i64).sum();
             cm.report_project_agents(id, &project_name(id), active, queued, "running");
         }
+        ended.into_iter().flatten().collect()
+    }
+
+    /// Port of the project's dev instance, if it serves the state API.
+    pub fn dev_port(pm: &ProcessManager, project_id: i64) -> Option<u16> {
+        pm.processes
+            .get(&project_id)
+            .filter(|e| ProcessManager::is_active_process(e.value()))
+            .and_then(|e| e.value().api_port)
+    }
+
+    /// Alerts and pause reason of a project's dev instance.
+    pub fn alerts(&self, project_id: i64) -> (Option<String>, Vec<RuntimeAlert>) {
+        self.get(project_id, Instance::Dev)
+            .map(|s| (s.dispatch_paused, s.alerts))
+            .unwrap_or_default()
     }
 }
 
@@ -246,7 +364,8 @@ impl RuntimeStateCache {
         pm: &ProcessManager,
         cm: &ConcurrencyManager,
         lookup: F,
-    ) where
+    ) -> Vec<FinishedRun>
+    where
         F: Fn(i64) -> Fut,
         Fut: std::future::Future<Output = Option<String>>,
     {
@@ -265,7 +384,7 @@ impl RuntimeStateCache {
                 .cloned()
                 .unwrap_or_else(|| format!("project {id}"))
         })
-        .await;
+        .await
     }
 }
 
@@ -282,12 +401,23 @@ pub fn spawn_poller(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            cache
+            let ended = cache
                 .poll_with_lookup(&pm, &cm, |id| {
                     let repo = repo.clone();
                     async move { repo.get_project(id).await.ok().flatten().map(|p| p.name) }
                 })
                 .await;
+            // Run records of ended runs (design §5.8).
+            for run in ended.into_iter().filter(|r| r.instance == Instance::Dev) {
+                crate::sdlc::requirement::runs::pull(
+                    &cache,
+                    &repo.pool(),
+                    run.project_id,
+                    run.port,
+                    &run.issue_id,
+                )
+                .await;
+            }
         }
     });
 }

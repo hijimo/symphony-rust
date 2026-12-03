@@ -204,3 +204,113 @@ async fn test_poll_with_lookup_resolves_names_once_and_falls_back() {
     assert_eq!(cm.get_project_status(4).unwrap().project_name, "Claims");
     assert_eq!(cm.get_project_status(5).unwrap().project_name, "project 5");
 }
+
+
+// ---------------------------------------------------------------------------
+// Requirement flow additions (harness refactor appendix D.3)
+// ---------------------------------------------------------------------------
+
+/// Fake rust-platform with alerts, credit, run records and resume. The
+/// running row disappears after `finish` is set.
+async fn flow_server(finish: Arc<AtomicBool>, resumed: Arc<AtomicBool>) -> u16 {
+    let f = finish.clone();
+    let app = Router::new()
+        .route(
+            "/api/v1/state",
+            get(move || {
+                let f = f.clone();
+                async move {
+                    let running = if f.load(Ordering::SeqCst) {
+                        json!([])
+                    } else {
+                        json!([{
+                            "issue_id": "5", "issue_identifier": "#5", "state": "in_progress",
+                            "started_at": "2026-11-13T07:50:00Z", "last_event_at": null,
+                            "credit_used": 1.25, "current_command": "cargo test",
+                            "last_message": "running tests"
+                        }])
+                    };
+                    Json(json!({
+                        "running": running, "retrying": [],
+                        "dispatch_paused": "kiro-cli 登录失效",
+                        "alerts": [
+                            {"issue_id": "", "kind": "login_lost", "message": "未登录", "since": "2026-11-13T07:00:00Z"},
+                            {"issue_id": "5", "kind": "label_conflict", "message": "多个状态", "since": "2026-11-13T07:10:00Z"}
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/runs",
+            get(|q: axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                assert_eq!(q.get("issue").map(String::as_str), Some("5"));
+                Json(json!({"issue": "5", "runs": [
+                    {"run_id": "r2", "issue_id": "5", "identifier": "#5", "stage": "in_progress",
+                     "started_at": "2026-11-13T07:50:00Z", "ended_at": "2026-11-13T08:00:00Z",
+                     "outcome": "finished", "credit_used": 2.5, "commands": [], "activity": {},
+                     "steering_documents": [], "documents_outside": [], "discarded_changes": []},
+                    {"run_id": "r1", "issue_id": "5", "identifier": "#5", "stage": "doc:spec",
+                     "started_at": "2026-11-13T07:00:00Z", "ended_at": "2026-11-13T07:05:00Z",
+                     "outcome": "failed", "reason": "boom", "credit_used": 0.5, "commands": [],
+                     "activity": {}, "steering_documents": [], "documents_outside": [], "discarded_changes": []}
+                ]}))
+            }),
+        )
+        .route(
+            "/api/v1/resume",
+            axum::routing::post(move || {
+                let r = resumed.clone();
+                async move {
+                    r.store(true, Ordering::SeqCst);
+                    axum::http::StatusCode::ACCEPTED
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    port
+}
+
+#[tokio::test]
+async fn test_state_carries_alerts_pause_credit_and_command_without_turn_count() {
+    let port = flow_server(Arc::default(), Arc::default()).await;
+    let cache = RuntimeStateCache::new();
+    cache.refresh(7, Instance::Dev, port).await;
+    let snap = cache.get(7, Instance::Dev).unwrap();
+    assert!(!snap.stale);
+    assert_eq!(snap.dispatch_paused.as_deref(), Some("kiro-cli 登录失效"));
+    assert_eq!(snap.alerts.len(), 2);
+    assert_eq!(snap.alerts[0].kind, "login_lost");
+    assert_eq!(snap.alerts[1].issue_id, "5");
+    let row = &snap.running[0];
+    assert_eq!(row.turn_count, 0);
+    assert_eq!(row.credit_used, 1.25);
+    assert_eq!(row.current_command.as_deref(), Some("cargo test"));
+}
+
+#[tokio::test]
+async fn test_finished_runs_are_reported_once_and_records_fetched() {
+    let finish = Arc::new(AtomicBool::new(false));
+    let resumed = Arc::new(AtomicBool::new(false));
+    let port = flow_server(finish.clone(), resumed.clone()).await;
+    let pm = ProcessManager::new();
+    let cm = ConcurrencyManager::new(5);
+    let cache = RuntimeStateCache::new();
+    pm.set_state(8, running_state(Some(port)));
+
+    assert!(cache.poll_once(&pm, &cm, |_| "p".into()).await.is_empty());
+    finish.store(true, Ordering::SeqCst);
+    let done = cache.poll_once(&pm, &cm, |_| "p".into()).await;
+    assert_eq!(done.len(), 1);
+    assert_eq!((done[0].project_id, done[0].issue_id.as_str(), done[0].port), (8, "5", port));
+    assert!(cache.poll_once(&pm, &cm, |_| "p".into()).await.is_empty());
+
+    let runs = cache.fetch_runs(port, "5", 10).await.unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["run_id"], "r2");
+
+    cache.resume(port).await.unwrap();
+    assert!(resumed.load(Ordering::SeqCst));
+}

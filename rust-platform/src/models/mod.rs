@@ -121,6 +121,8 @@ pub struct LiveSession {
     pub turn_count: u32,
     /// Credits the harness reported for this run so far.
     pub credit_used: f64,
+    /// Latest client-terminal command still running (redacted).
+    pub current_command: Option<String>,
 }
 
 impl LiveSession {
@@ -144,6 +146,7 @@ impl LiveSession {
             last_reported_total_tokens: 0,
             turn_count: 0,
             credit_used: 0.0,
+            current_command: None,
         }
     }
 
