@@ -1,6 +1,6 @@
 # Symphony 重构方案：需求入口 + 调度监测，开发交给 Harness
 
-> 状态：已确认。P0 到 P3 已完成（实测与测试结果见附录 C.8 到 C.10），下一步进入 P4。
+> 状态：已确认。P0 到 P3 已完成（实测与测试结果见附录 C.8 到 C.10）。P4 的功能已实现并通过自动化测试（附录 C.11），真实 GitLab 上的端到端验收待做。
 > 决策见附录 A，已知并接受的风险见附录 B，实测记录见附录 C，标记、接口与配置约定见附录 D。
 
 ## 目录
@@ -838,7 +838,7 @@ flowchart TB
 | P1 ✅ | `AcpClient` 替换 `CodexClient`；进程模型；运行环境；第 12 章中与 kiro 相关的待验证项 | 用假 ACP server 的单元和集成测试通过；第 11 章中与进程相关的前 5 个场景通过。已完成，见附录 C.8 |
 | P2 ✅ | 稳定性问题 S1 到 S15；派发前核对与运行后校验；失败计数与进展检查；合并器 | 第 11 章其余场景用模拟数据通过。已完成，见附录 C.9 |
 | P3 ✅ | org-config 全部内容（组织层规则、阶段 prompt、兜底 AGENTS.md、模板、skill）；AGENTS.md 分层注入；项目接入与每月巡检 issue | 真实 kiro 在测试项目上跑通 spec、plan、开发三个阶段，产出最终 MR 并进入 Merging。已完成，见附录 C.10 |
-| P4 | 关卡改为 issue 承载；新建需求、收件箱、需求详情、退回与取消；告警信号生成需求 | 从提需求到需求合并，全程不需要打开 GitLab 页面 |
+| P4 | 关卡改为 issue 承载；新建需求、收件箱、需求详情、退回与取消；告警信号生成需求 | 从提需求到需求合并，全程不需要打开 GitLab 页面。功能和自动化测试已完成，见附录 C.11；真实端到端待做 |
 | P5 | 删除第 9 章列出的旧代码；数据库迁移 | 仓库中不再引用 codex、`docs/changes`、validation gate |
 
 ### 10.3 上线条件
@@ -950,6 +950,16 @@ P1 中实测的结论见附录 C.8：
 | 52 | 阶段 prompt 放在 WORKFLOW 正文中，用 `<!-- symphony:prompt stage=... -->` 分段；GitLab 模板提供三段，GitHub、Gitea 模板保持原样 | 3.3 |
 | 53 | Symphony 自己建的 issue（项目接入、每月巡检）记在 web-platform 的 `symphony_issues` 表中，以记录而不是 label 作为豁免 G1 到 G3 的依据；已有项目的接入 issue 由 owner 手动触发，不在上线时批量创建 | 8.3、附录 D.2 |
 | 54 | 合并器第 6 项对合并提交只看它相对每个父提交都有的改动：干净的合并不算修改测试，解决冲突时改了测试仍然算 | 6.2、附录 C.10 |
+| 55 | 内部接口的 token 按项目派生（加密密钥对项目 id 做 HMAC），不落库；web-platform 重启后不变，一个 rust-platform 进程只能读自己项目的审批记录 | 附录 D.2 |
+| 56 | 审批记录接口对 Symphony 已知的项目总是返回 200，即使没有任何审批，因为 rust-platform 判断 fast label 时需要审批人名单 | 附录 D.2 |
+| 57 | 人在 Symphony 中的操作用项目 token 写 GitLab，评论中写明操作人。rust-platform 运行后校验 label 时，如果 web-platform 记录了运行期间人的操作（`human_actions`），就保留这次 label 变化 | 3.2、3.5、附录 D.2 |
+| 58 | 相似 issue 由 Symphony 拉取最近 180 天更新的 issue，按字符二元组的重合比例排序；GitLab 的关键词检索对中文标题召回不足 | 4.2 |
+| 59 | harness 设置（MCP、验证命令、追加受保护路径、单条命令上限、harness token）存在单独的表中，只渲染进 web-platform 生成的 GitLab WORKFLOW；自定义 WORKFLOW 不改动 | 5.1、6.2、附录 D.4 |
+| 60 | harness token 的账户必须正好是 Developer。rust-platform 把这个账户和项目 token 账户都当作 agent；harness 自己的 git 命令只用 Symphony 的 askpass，不用个人凭据（如钥匙串） | 6.1、附录 B |
+| 61 | 权限：退回到 Spec 需要 G2 审批人，退回到 Plan 需要 G3 审批人；取消需求需要项目 owner、提需求的人或 G1 审批人；Merge Review 的确认和退回需要 GitLab Maintainer | 3.5、6.2 |
+| 62 | 告警信号生成的需求使用缺陷模板，"证据"一节插在"现象"之后；LLM 起草的内容不完整时停在 Intent，由人补全后提交 | 4.1 |
+| 63 | 提醒通过已有的通知渠道发出，每个需求在同一等待状态下只提醒一次；`gate.reminder_days` 是 web-platform 的系统配置 | 3.6 |
+| 64 | P4 只新增，不删除：GitHub、Gitea 项目继续使用文档流程，旧代码在 P5 删除 | 10.2 |
 
 ## 附录 B：已知并接受的风险
 
@@ -963,6 +973,7 @@ P1 中实测的结论见附录 C.8：
 | agent 修改工作分支上的 AGENTS.md，影响自己后续的行为 | kiro 加载 workspace 中的 AGENTS.md | `instruction_guard` 在 issue 上提示；合入默认分支前要经过 Merge Review | — |
 | token 所属账户本人在 GitLab 上改 label，被当作 agent 的改动回滚 | 同一账户无法区分人和 agent（决策 45） | 运行期间该账户本人不要直接改 label，改在收件箱操作 | 使用 harness token 后按账户区分 |
 | agent 在本机调用 rust-platform 的 `/api/v1/resume` 或读到 `SYMPHONY_INTERNAL_TOKEN` | 以部署账户运行、不加沙箱；接口只监听 127.0.0.1 | 内部 token 不传给 harness；接口只影响派发暂停，不能写审批 | 远程执行沙箱 |
+| 人在 Symphony 中的操作（批准、回答、退回）在 GitLab 上显示为项目 owner 的操作 | web-platform 使用项目 token（决策 13、57） | 评论正文写明操作人；授权依据是 web-platform 的记录，不是 GitLab 上的评论 | 按用户的 token 写 GitLab |
 
 ## 附录 C：实测记录
 
@@ -1195,9 +1206,50 @@ GitLab 和 web-platform 接口的请求形状用 wiremock 测试（`tests/flow_g
 - 项目接入和每月巡检 issue 只在假 GitLab 上测试，没有用真实 kiro 跑一次项目接入（上线条件之一，留到 P4 收尾时做）。
 - 审批记录接口（附录 D.2）仍待 P4。
 
+### C.11 P4 实现与测试结果
+
+P4 只新增，不删除旧代码（决策 64）。新流程只对 GitLab 项目启用。
+
+**web-platform**（`web-platform/src/sdlc/requirement/`）：
+- 数据库：V031 需求、审批、Merge Review 确认、需求事件；V032 运行记录和提醒记录；V033 harness 设置。
+- 锚点的规范化和 hash 与 rust-platform 用同一组测试向量（`hashes_match_rust_platform_vectors` 和 `hashes_match_web_platform_vectors`）。
+- 内部接口 `/internal/v1/approvals`、`/invalidate`：按项目派生 token（决策 55、56），返回 `human_actions`（决策 57）。启动 rust-platform 时传入 `SYMPHONY_WEB_URL`、`SYMPHONY_INTERNAL_TOKEN`。
+- 关卡与人的操作：批准（必须带审阅时的 hash，G1 先过模板检查）、要求修改、拒绝、接受变更、退回到 Spec / Plan、取消（关闭未合并的 Task MR 和子 Task，保留集成分支，另行确认删除）、Merge Review 确认（GitLab Maintainer，按 MR head 记录）与退回、重试、回答。权限见决策 61。
+- 新建需求：页面上下文（架构文档及 §5 链接的子文档按 blob id 缓存、里程碑、模板）、LLM 多轮对话（只读工具 `search_issues`、`read_file`、`get_merge_request` 在服务端绑定本项目，`update_draft` 提交草稿）、相似 issue（决策 58）、附件上传、提交（模板检查、密钥扫描、提交时重新核对里程碑、`track:plan` 只限 G3 审批人、依赖关联）、准入检查评论、G1 要求修改后重新提交。
+- 告警信号生成需求（决策 62）：证据重新脱敏，放进代码块并标注外部数据，HTML 注释被改写，防止伪造标记。
+- 需求详情、需求列表、收件箱（7 类条目和系统告警，超时置顶）、提醒（决策 63）、恢复派发。
+- runtime_state 读取 `alerts`、`dispatch_paused`、`credit_used`、`current_command`，`turn_count` 不再必需；运行结束后拉取运行记录入库。
+- 项目 harness 设置与 WORKFLOW 渲染（决策 59）；harness token 只接受 Developer 账户（决策 60）。
+- 看板：`Merge Review`、`symphony/blocked`、`symphony/failed`、已取消的需求有各自的子状态；GitLab 项目的需求卡片进入需求详情。
+
+**rust-platform**：
+- 运行后校验遇到 `human_actions` 时保留 label 变化；web-platform 写的评论不计入进展指纹。
+- `/api/v1/state` 的 running 行带 `current_command`（已脱敏）。
+- `agent.mcp_servers` 传给 `session/new`。
+- harness token：作为 harness 的 `GITLAB_TOKEN`；harness 自己的 git 命令只用 askpass，重置个人凭据助手；harness 账户被当作 agent（运行后校验、GitLab 中的回答、fast label）；这个账户高于 Developer 或不是成员时暂停开发阶段派发，告警 `branch_protection`。
+
+**web-frontend**：收件箱（`/inbox`，侧栏入口）、新建需求（`/projects/:id/requirements/new`，`?iid=` 继续修改）、需求详情（`/projects/:id/requirements/:iid`，含审批面板，G1 打开时重新生成准入检查）、项目设置的"需求流程"页签。GitLab 项目看板的"新建需求"进入新页面，旧的"开始文档流程"只在其他平台显示。
+
+**测试**：部分测试先写并确认先失败（例如 `a_send_back_recorded_by_web_platform_during_a_run_is_kept`、spawn 注入内部 token 的测试），其余测试和实现在同一步写成。
+- 新的假 GitLab 测试桩 `web-platform/tests/req_support`：REST v4、子 Task 的 GraphQL 查询、按 token 区分账户、可控时钟，以及按脚本回复的 chat completions。
+- `cargo test --workspace --no-fail-fast`，87 个测试目标，1567 个通过，1 个失败，69 个忽略。失败的仍是基线中的 `partial_clone_checkout_authenticates_lazy_blob_fetch`。与 P3 相比新增 67 个通过：
+  - 新测试目标 `api_internal_approvals` 5、`api_requirement_gates` 13、`api_requirement_inbox` 5、`api_requirement_new` 8、`api_requirement_signal` 2、`api_harness_settings` 3；
+  - web-platform lib 255 → 276，rust-platform lib 288 → 292，`flow_scenarios_test` 39 → 43，`runtime_state` 7 → 9；
+  - `api_signals` 的生成需求测试改为新行为，数量不变。
+- 开发机开着代理（shell 的 `http_proxy` 等变量，或 reqwest 读取的 macOS 系统代理）时，本机测试服务器的请求被代理返回 502，第一次全量运行有 292 个测试因此失败。运行测试时设置 `NO_PROXY=127.0.0.1,localhost`。
+- web-frontend：vitest 50 个文件、345 个测试全部通过，新增 25 个（`ApprovalPanel` 5、`HarnessSettingsEditor` 4、`NewRequirementPage` 6、`InboxPage` 3、`RequirementDetailPage` 7）；`npm run build` 通过。
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过。
+
+**尚未覆盖**：
+- 第 10.2 节的检查点"从提需求到需求合并，全程不需要打开 GitLab 页面"还没有在真实 GitLab 上跑：测试项目唯一的 runner 已经 stale，最终 MR 的 pipeline 不会开始。
+- 没有用真实 LLM 跑过新建需求对话和准入检查，只用了按脚本回复的假服务。
+- 真实 GitLab 上尚未核实的接口：子 Task 查询中嵌套的 label 部件、`members/all?query=`、`uploads`、`repository/compare` 的落后数、`HEAD repository/files` 的 `X-Gitlab-Blob-Id`。
+- 已有的普通 GitLab issue 没有"转为需求"的入口，只能通过新建需求页面或打上阶段 label 进入流程。
+- 项目接入 issue 的真实运行（上线条件之一）。
+
 ## 附录 D：标记、接口与配置约定
 
-P2 实现后固定下来的约定，P3 补充了 workpad、阶段 prompt 和 Symphony 自建 issue 的部分。P4 的 web-platform 按这里实现。
+P2 实现后固定下来的约定，P3 补充了 workpad、阶段 prompt 和 Symphony 自建 issue 的部分，P4 补充了 web-platform 的标记、内部接口和项目设置。
 
 ### D.1 GitLab 上的标记
 
@@ -1220,8 +1272,18 @@ P2 实现后固定下来的约定，P3 补充了 workpad、阶段 prompt 和 Sym
 | `<!-- symphony:onboarding -->` | Symphony（web-platform） | issue 描述 | 项目接入 issue（`symphony/onboarding`） |
 | `<!-- symphony:arch-audit period=<YYYY-MM> -->` | Symphony（web-platform） | issue 描述 | 每月巡检 issue（`symphony/arch-audit`） |
 | `<!-- symphony:prompt stage=<spec\|plan\|dev> -->` | 项目 WORKFLOW | WORKFLOW 正文 | 阶段 prompt 的分段（3.3） |
+| `<!-- symphony:admission -->` | web-platform | 评论 | G1 准入检查，原地编辑，不在任何锚点内（4.3） |
+| `<!-- symphony:approved gate=<关卡> hash=<hash> -->` | web-platform | 评论 | 审批快照，含被批准内容的全文；正文中的 `<!-- symphony:` 改写为 `<!-- (quoted) symphony:` |
+| `<!-- symphony:changes-requested gate=<关卡> -->` | web-platform | 评论 | 要求修改的意见 |
+| `<!-- symphony:rejected gate=G1 -->`、`<!-- symphony:cancelled -->` | web-platform | 评论 | G1 拒绝、取消需求（列出关闭的 MR、子 Task 和保留的集成分支） |
+| `<!-- symphony:sent-back to=<spec\|plan> -->` | web-platform | 评论 | 从开发阶段退回 |
+| `<!-- symphony:merge-confirmed -->`、`<!-- symphony:merge-sent-back -->` | web-platform | 评论 | Merge Review 的确认（列出 MR 和 head）与退回 |
+| `<!-- symphony:retry -->`、`<!-- symphony:branch-deleted -->` | web-platform | 评论 | 重试失败的需求、删除已取消需求的集成分支 |
+| `<!-- symphony:answer -->` | web-platform | 评论末尾 | 收件箱中的回答，正文写明回答人 |
+| `<!-- symphony:draft-incomplete -->` | web-platform | 评论 | 告警信号生成的草稿没有通过模板检查，停在 Intent |
+| `<!-- symphony:signal id=<n> -->` | web-platform | issue 描述的"证据"一节 | 需求来自哪个告警信号 |
 
-Symphony 自己的评论不计入进展指纹（5.6）。子 Task 的状态 label 为 `status/todo`、`status/doing`、`status/review`，由 agent 管理。
+Symphony 自己的评论（包括上表中 web-platform 写的）不计入进展指纹（5.6）。子 Task 的状态 label 为 `status/todo`、`status/doing`、`status/review`，由 agent 管理。
 
 ### D.2 web-platform 内部接口（P4 实现）
 
@@ -1243,8 +1305,10 @@ rust-platform 读取 `SYMPHONY_WEB_URL`、`SYMPHONY_INTERNAL_TOKEN` 两个环境
 
 - `gates` 只列仍然有效的审批；`exempt` 是按 track 豁免的关卡；`approvers` 缺省或为空表示项目成员都能审批。
 - Symphony 自己建的 issue（`symphony_issues` 表中有记录，`sdlc::symphony_issues::opened_by_symphony`）返回 `track: "fast"`、`exempt: ["G1", "G2", "G3"]`。
-- 没有任何记录时返回 404，rust-platform 按 `track: full`、无审批处理。
+- 对 Symphony 已知的项目总是返回 200；没有任何审批时 `track: "full"`、`gates` 为空，`approvers` 仍然给出（决策 56）。404 只在旧版本中出现，rust-platform 仍按 `track: full`、无审批处理。
+- `human_actions`：人在 Symphony 中的最近 20 次操作（`{"kind": "sent_back", "at": "2026-12-01T00:00:00Z"}`，新的在前），供运行后校验区分人和 agent 的 label 变化（决策 57）。
 - 其他状态码或连接失败：不派发，`/api/v1/state` 的 `alerts` 中出现 `approvals_unavailable`。
+- token 按项目派生（决策 55），项目路径和 token 对不上时返回 401。`SYMPHONY_WEB_URL` 默认为 `http://127.0.0.1:<SERVER_PORT>`，web-platform 进程设置了 `SYMPHONY_WEB_URL` 时用它。Caddy 示例配置对 `/internal/*` 返回 404。
 
 `POST /internal/v1/approvals/invalidate`，body 为 `{"project": "...", "iid": 5, "from_gate": "G2", "reason": "..."}`：使 `from_gate` 及之后的审批失效，成功返回 2xx。
 
@@ -1252,9 +1316,9 @@ rust-platform 读取 `SYMPHONY_WEB_URL`、`SYMPHONY_INTERNAL_TOKEN` 两个环境
 
 | 接口 | 内容 |
 |---|---|
-| `GET /api/v1/state` | 新增 `dispatch_paused`（登录失效原因，正常时不出现）和 `alerts`：`{issue_id, kind, message, since}`，`issue_id` 为空表示系统告警。`kind` 有 `login_lost`、`approvals_unavailable`、`branch_protection`、`label_conflict`、`approval_mismatch`。running 行新增 `credit_used` |
+| `GET /api/v1/state` | 新增 `dispatch_paused`（登录失效原因，正常时不出现）和 `alerts`：`{issue_id, kind, message, since}`，`issue_id` 为空表示系统告警。`kind` 有 `login_lost`、`approvals_unavailable`、`branch_protection`、`label_conflict`、`approval_mismatch`。running 行新增 `credit_used` 和 `current_command`（正在执行的终端命令，已脱敏）；web-platform 不再要求 `turn_count` |
 | `POST /api/v1/resume` | 收件箱的"恢复"：登录修好后恢复派发 |
-| `GET /api/v1/runs?issue=<iid>&limit=<n>` | 运行记录，新的在前，默认 50 条（5.8） |
+| `GET /api/v1/runs?issue=<iid>&limit=<n>` | 运行记录，新的在前，默认 50 条（5.8）。web-platform 在运行结束后和打开需求详情时拉取，存入 `run_records` 表 |
 
 ### D.4 WORKFLOW 配置
 
@@ -1265,7 +1329,11 @@ rust-platform 读取 `SYMPHONY_WEB_URL`、`SYMPHONY_INTERNAL_TOKEN` 两个环境
 | `gate.enforce` | `true` | `false` 仅用于开发环境，所有关卡视为豁免 |
 | `gate.fast_labels` | 空 | fast track 白名单 label（3.1） |
 | `gate.protected_paths` | 空 | 在默认受保护路径之外追加（6.2） |
-| `verify.command` | 空 | 项目的标准验证入口，写入兜底规则（7.1）；P4 由项目设置渲染 |
+| `verify.command` | 空 | 项目的标准验证入口，写入兜底规则（7.1）；由项目设置渲染 |
+| `agent.mcp_servers` | 空 | 项目 MCP 服务器，`session/new` 的 `mcpServers`（ACP `McpServer` 对象，必须有 `name`）；由项目设置渲染 |
+| `agent.max_tool_runtime_ms` | 14400000 | 单条终端命令上限；项目设置中可改 |
+
+web-platform 生成的 GitLab WORKFLOW 从项目设置渲染 `agent.mcp_servers`、`agent.max_tool_runtime_ms`、`verify.command`、`gate.fast_labels`（项目的 fast track 白名单）和 `gate.protected_paths`；自定义 WORKFLOW 不改动（决策 59）。
 
 GitLab 项目的 `tracker.active_states` 不再生效，派发状态固定为 `doc:spec`、`doc:plan`、`Todo`、`In Progress`、`Merging`。正文的阶段分段见 3.3。
 
@@ -1276,6 +1344,22 @@ GitLab 项目的 `tracker.active_states` 不再生效，派发状态固定为 `d
 | rust-platform 环境变量 | `SYMPHONY_ORG_CONFIG_DIR` | 未设置 | 组织规则版本的导出目录（`<workspace_root>/org-config/<sha>`），由 web-platform 设置；未设置时用随版本发布的默认规则 |
 | web-platform 系统配置 | `symphony_issues.enabled` | `true` | `false` 时不自动建项目接入和每月巡检 issue；手动接入接口不受影响 |
 | web-platform 接口 | `POST /api/projects/{id}/onboarding-issue` | — | 项目 owner 为 GitLab 项目建接入 issue；已经建过时返回 409 |
+| web-platform 系统配置 | `gate.reminder_days` | `2` | 人工状态和 `symphony/blocked` 等待超过这么多天后在收件箱置顶并提醒（3.6） |
+| rust-platform 环境变量 | `SYMPHONY_WEB_URL`、`SYMPHONY_INTERNAL_TOKEN` | — | 审批记录接口（D.2），由 web-platform 设置；token 不传给 harness |
+| rust-platform 环境变量 | `SYMPHONY_HARNESS_TOKEN`、`SYMPHONY_HARNESS_USER` | 未设置 | 项目设置了 harness token 时由 web-platform 传入。harness 用它作 `GITLAB_TOKEN` 和 git 凭据，rust-platform 把这个账户当作 agent，并在它高于 Developer 时暂停开发阶段派发（6.1） |
+
+web-platform 的需求接口（都在 `/api/projects/{id}` 下，需要项目成员身份）：
+
+| 接口 | 说明 |
+|---|---|
+| `GET /requirements`、`GET /requirements/{iid}` | 带阶段 label 的父 Issue 列表；需求详情 |
+| `GET /requirements/new/context`、`GET /requirements/new/similar?q=`、`POST /requirements/new/chat`、`POST /requirements/new/upload?filename=` | 新建需求页面的上下文、相似 issue、LLM 对话、附件上传 |
+| `POST /requirements`、`POST /requirements/{iid}/resubmit`、`POST /requirements/{iid}/admission` | 提交、G1 要求修改后重新提交、重新生成准入检查 |
+| `GET /requirements/{iid}/review`，`POST .../approve`、`request-changes`、`reject`、`accept-change` | 审批页内容与关卡决定；`approve` 需要带审阅时的 `contentHash` |
+| `POST .../send-back`、`cancel`，`DELETE .../integration-branch` | 退回到 Spec / Plan、取消、删除已取消需求的集成分支 |
+| `POST .../merge-confirm`、`merge-send-back`、`retry`、`answer` | Merge Review 确认（带 MR head）与退回、失败重试、回答提问 |
+| `GET/PUT /harness-settings`、`POST /resume-dispatch` | harness 设置（PUT 需要 owner）、登录修好后恢复派发（owner） |
+| `GET /api/inbox?projectId=` | 收件箱（所有有权限的 GitLab 项目） |
 
 ### D.5 rust-platform 本地文件
 
