@@ -25,6 +25,7 @@ import ProjectReposEditor from '../../components/projects/ProjectReposEditor';
 import GateApproversEditor from '../../components/projects/GateApproversEditor';
 import DocTemplatesEditor from '../../components/projects/DocTemplatesEditor';
 import SignalKeysEditor from '../../components/projects/SignalKeysEditor';
+import HarnessSettingsEditor from '../../components/projects/HarnessSettingsEditor';
 import ProjectOrgConfigPanel from '../../components/projects/ProjectOrgConfigPanel';
 import { useAuthStore } from '../../store/auth';
 import ProjectTokenAlert from '../../components/projects/ProjectTokenAlert';
@@ -387,6 +388,7 @@ export default function ProjectSettingsPage() {
             <Tab label="关联仓库" />
             <Tab label="文档模板" />
             <Tab label="信号接入" />
+            <Tab label="需求流程" />
             <Tab label="危险操作" />
           </Tabs>
 
@@ -673,7 +675,17 @@ export default function ProjectSettingsPage() {
             {tab === 6 && <SignalKeysEditor projectId={projectId} />}
           </TabPanel>
 
+          {/* Tab 8: Requirement flow (harness refactor §5.1, §6.1) */}
           <TabPanel value={tab} index={7}>
+            {tab === 7 && (
+              <HarnessSettingsEditor
+                projectId={projectId}
+                canEdit={project.my_role === 'owner' || project.my_role === 'admin'}
+              />
+            )}
+          </TabPanel>
+
+          <TabPanel value={tab} index={8}>
             <Box
               sx={{
                 p: 3,

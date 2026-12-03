@@ -53,7 +53,8 @@ export default function SignalCard({ s, onChanged }: { s: SignalRecord; onChange
     try {
       const v = await createSignalIntent(s.projectId, s.id);
       onChanged();
-      navigate(`/projects/${s.projectId}/changes/${v.flow.issueIid}`);
+      if (v.iid) navigate(`/projects/${s.projectId}/requirements/${v.iid}`);
+      else if (v.flow) navigate(`/projects/${s.projectId}/changes/${v.flow.issueIid}`);
     } catch (e) {
       setError((e as Error).message);
     } finally {

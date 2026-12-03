@@ -137,11 +137,11 @@ describe('KanbanPage stage view', () => {
     expect(await screen.findByTestId('stage-col-plan')).toBeInTheDocument();
   });
 
-  it('"新建需求" navigates to the new change page', async () => {
+  it('"新建需求" opens the requirement conversation on GitLab projects', async () => {
     const user = userEvent.setup();
     renderPage();
     await screen.findByTestId('stage-col-plan');
     await user.click(screen.getByRole('button', { name: '新建需求' }));
-    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/projects/1/changes/new'));
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/projects/1/requirements/new'));
   });
 });

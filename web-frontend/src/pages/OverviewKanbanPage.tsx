@@ -172,7 +172,12 @@ function StageOverview({ toggle }: { toggle: ReactNode }) {
       {!data && loading && <Skeleton variant="rounded" height={300} sx={{ borderRadius: '8px' }} />}
       {data && data.projects.length === 0 && <OverviewEmptyState />}
       {data && data.projects.length > 0 && (
-        <StageBoard data={data} projectId={data.projects[0].projectId} onChanged={() => void load()} />
+        <StageBoard
+          data={data}
+          projectId={data.projects[0].projectId}
+          onChanged={() => void load()}
+          platformOf={(pid) => data.projects.find((p) => p.projectId === pid)?.platform}
+        />
       )}
     </Box>
   );

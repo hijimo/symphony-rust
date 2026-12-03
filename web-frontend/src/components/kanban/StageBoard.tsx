@@ -71,7 +71,40 @@ const SUB_STATE_COLOR: Record<string, 'error' | 'info' | 'success'> = {
   已批准待合并: 'success',
 };
 
-function Card({ card, projectId, onStart }: { card: StageIssueCard; projectId: number; onStart: (c: StageIssueCard) => void }) {
+/** Stage labels of the requirement flow carried by GitLab issues (§3.1). */
+const REQUIREMENT_LABELS = [
+  'doc:intent',
+  'doc:intent-review',
+  'doc:spec',
+  'doc:spec-review',
+  'doc:plan',
+  'doc:plan-review',
+  'todo',
+  'in progress',
+  'merging',
+  'merge review',
+];
+
+/** Card opens the requirement detail: a GitLab issue with a flow stage label and no document flow. */
+export function isRequirementCard(card: Pick<StageIssueCard, 'flow' | 'labels'>, platform: string | undefined): boolean {
+  return (
+    platform === 'gitlab' &&
+    !card.flow &&
+    card.labels.some((l) => REQUIREMENT_LABELS.includes(l.trim().toLowerCase()) || l === 'symphony/cancelled')
+  );
+}
+
+function Card({
+  card,
+  projectId,
+  platform,
+  onStart,
+}: {
+  card: StageIssueCard;
+  projectId: number;
+  platform?: string;
+  onStart: (c: StageIssueCard) => void;
+}) {
   const navigate = useNavigate();
   const p = card.placement;
   const pid = card.projectId ?? projectId;
@@ -111,7 +144,15 @@ function Card({ card, projectId, onStart }: { card: StageIssueCard; projectId: n
       </Box>
       <Link
         component="button"
-        onClick={() => navigate(card.flow ? `/projects/${pid}/changes/${card.iid}` : `/projects/${pid}/issues/${card.iid}`)}
+        onClick={() =>
+          navigate(
+            isRequirementCard(card, platform)
+              ? `/projects/${pid}/requirements/${card.iid}`
+              : card.flow
+                ? `/projects/${pid}/changes/${card.iid}`
+                : `/projects/${pid}/issues/${card.iid}`,
+          )
+        }
         sx={{ fontSize: 13, textAlign: 'left', color: '#191b23' }}
       >
         #{card.iid} {card.title}
@@ -124,7 +165,7 @@ function Card({ card, projectId, onStart }: { card: StageIssueCard; projectId: n
               文档 MR
             </Link>
           )}
-          {!card.flow && ['plan', 'build'].includes(card.placement.column) && !card.placement.anomaly &&
+          {!card.flow && platform !== 'gitlab' && ['plan', 'build'].includes(card.placement.column) && !card.placement.anomaly &&
             ['待启动', '排队'].includes(card.placement.subState) && (
             <Button size="small" sx={{ fontSize: 11, py: 0, minWidth: 0 }} onClick={() => onStart(card)}>
               开始文档流程
@@ -144,10 +185,13 @@ export default function StageBoard({
   data,
   projectId,
   onChanged,
+  platformOf,
 }: {
-  data: Pick<StageKanban, 'columns'> & Partial<Pick<StageKanban, 'prError' | 'fastTrackLabels'>>;
+  data: Pick<StageKanban, 'columns'> & Partial<Pick<StageKanban, 'prError' | 'fastTrackLabels' | 'platform'>>;
   projectId: number;
   onChanged: () => void;
+  /** Platform of a card's project (global board); defaults to `data.platform`. */
+  platformOf?: (projectId: number) => string | undefined;
 }) {
   const navigate = useNavigate();
   const [starting, setStarting] = useState<StageIssueCard | null>(null);
@@ -175,7 +219,13 @@ export default function StageBoard({
             </Box>
             <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
               {c.issues.map((i) => (
-                <Card key={`${i.projectId ?? projectId}-${i.iid}`} card={i} projectId={projectId} onStart={setStarting} />
+                <Card
+                  key={`${i.projectId ?? projectId}-${i.iid}`}
+                  card={i}
+                  projectId={projectId}
+                  platform={platformOf ? platformOf(i.projectId ?? projectId) : data.platform}
+                  onStart={setStarting}
+                />
               ))}
               {c.mergeRequests.map((mr) => (
                 <Paper key={`mr-${mr.projectId ?? projectId}-${mr.iid}`} variant="outlined" sx={{ p: 1 }}>

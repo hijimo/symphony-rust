@@ -24,9 +24,15 @@ export async function ignoreSignal(projectId: number, signalId: number, days: 1 
   await client.post(`/projects/${projectId}/signals/${signalId}/ignore`, { days });
 }
 
-/** Start an incident document flow from the signal (P3 §3 S4). */
-export async function createSignalIntent(projectId: number, signalId: number): Promise<{ flow: { issueIid: number } }> {
-  const res = await client.post<ResponseData<{ flow: { issueIid: number } }>>(
+/**
+ * Create a requirement from the signal. GitLab projects answer `{ iid }`
+ * (harness refactor §4.1); others start the document flow (`{ flow }`).
+ */
+export async function createSignalIntent(
+  projectId: number,
+  signalId: number,
+): Promise<{ iid?: number; flow?: { issueIid: number } }> {
+  const res = await client.post<ResponseData<{ iid?: number; flow?: { issueIid: number } }>>(
     `/projects/${projectId}/signals/${signalId}/intent`,
     {},
     // Creates the issue, branch, workspace and docs MR.

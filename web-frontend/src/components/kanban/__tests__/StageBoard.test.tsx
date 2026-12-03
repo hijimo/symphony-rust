@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import theme from '../../../theme';
 import { server } from '../../../test/mocks/server';
 import { PID, makeFlow, stageKanban } from '../../../test/workbenchFixtures';
-import StageBoard from '../StageBoard';
+import StageBoard, { isRequirementCard } from '../StageBoard';
 import type { StageKanban } from '../../../types/changes';
 
 function Where() {
@@ -161,6 +161,9 @@ describe('StageBoard', () => {
     expect(screen.getByTestId('location')).toHaveTextContent(`/projects/${PID}/issues/1`);
   });
 
+  /** The document flow stays for non-GitLab projects (harness refactor §1.4). */
+  const githubBoard = () => ({ ...stageKanban(), platform: 'github' });
+
   it('"开始文档流程" only on 待启动 cards without flow; dialog POSTs /changes and navigates', async () => {
     const user = userEvent.setup();
     const bodies: unknown[] = [];
@@ -175,7 +178,7 @@ describe('StageBoard', () => {
         });
       }),
     );
-    const { onChanged } = renderBoard(stageKanban());
+    const { onChanged } = renderBoard(githubBoard());
     expect(within(screen.getByTestId('stage-card-2')).queryByRole('button', { name: '开始文档流程' })).not.toBeInTheDocument();
     expect(within(screen.getByTestId('stage-card-3')).queryByRole('button', { name: '开始文档流程' })).not.toBeInTheDocument();
 
@@ -202,7 +205,7 @@ describe('StageBoard', () => {
         return HttpResponse.json({ success: true, retCode: '0', retMsg: 'ok', data: makeFlow() });
       }),
     );
-    renderBoard(stageKanban());
+    renderBoard(githubBoard());
     await user.click(within(screen.getByTestId('stage-card-1')).getByRole('button', { name: '开始文档流程' }));
     await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '开始' }));
     await waitFor(() => expect(bodies).toEqual([{ track: 'plan', issueIid: 1 }]));
@@ -217,7 +220,7 @@ describe('StageBoard', () => {
         return HttpResponse.json({ success: true, retCode: '0', retMsg: 'ok', data: { issueIid: 1, track: 'fast' } });
       }),
     );
-    const data = stageKanban();
+    const data = githubBoard();
     data.fastTrackLabels = ['hotfix'];
     const { onChanged } = renderBoard(data);
     await user.click(within(screen.getByTestId('stage-card-1')).getByRole('button', { name: '开始文档流程' }));
@@ -248,13 +251,37 @@ describe('StageBoard', () => {
         HttpResponse.json({ success: false, retCode: 'BIZ_003', retMsg: 'Issue 已有文档流程' }, { status: 409 }),
       ),
     );
-    const { onChanged } = renderBoard(stageKanban());
+    const { onChanged } = renderBoard(githubBoard());
     await user.click(within(screen.getByTestId('stage-card-1')).getByRole('button', { name: '开始文档流程' }));
     const dialog = await screen.findByRole('dialog');
     await user.click(within(dialog).getByRole('button', { name: '开始' }));
     expect(await within(dialog).findByText('Issue 已有文档流程')).toBeInTheDocument();
     expect(screen.getByTestId('location')).toHaveTextContent(`/projects/${PID}/kanban`);
     expect(onChanged).not.toHaveBeenCalled();
+  });
+});
+
+describe('StageBoard requirement flow (GitLab)', () => {
+  beforeEach(() => {
+    localStorage.setItem('token', 'mock-token');
+    localStorage.setItem('expiresAt', '2099-01-01T00:00:00Z');
+  });
+
+  it('opens requirement cards in the requirement detail and hides the document flow', async () => {
+    const user = userEvent.setup();
+    const data = stageKanban();
+    data.columns[0].issues[0] = { ...data.columns[0].issues[0], flow: null, labels: ['doc:intent-review', 'track:full'] };
+    renderBoard(data);
+    expect(screen.queryByRole('button', { name: '开始文档流程' })).not.toBeInTheDocument();
+    await user.click(within(screen.getByTestId('stage-card-1')).getByRole('button', { name: /#1/ }));
+    expect(screen.getByTestId('location')).toHaveTextContent(`/projects/${PID}/requirements/1`);
+  });
+
+  it('isRequirementCard needs GitLab, no document flow and a flow stage label', () => {
+    expect(isRequirementCard({ flow: null, labels: ['Merge Review'] }, 'gitlab')).toBe(true);
+    expect(isRequirementCard({ flow: null, labels: ['symphony/cancelled'] }, 'gitlab')).toBe(true);
+    expect(isRequirementCard({ flow: null, labels: ['bug'] }, 'gitlab')).toBe(false);
+    expect(isRequirementCard({ flow: null, labels: ['Todo'] }, 'github')).toBe(false);
   });
 });
 
