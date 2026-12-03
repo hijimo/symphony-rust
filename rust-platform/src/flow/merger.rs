@@ -89,9 +89,37 @@ pub fn tampered_test_files(commits: &[(Commit, Vec<String>)]) -> Vec<String> {
     tampered
 }
 
+/// `text` without `<!-- ... -->` comments (they may span lines).
+fn strip_html_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find("-->") {
+            Some(end) => rest = &rest[start + end + 3..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// "无" on its own or followed by punctuation (not words like "无论").
+fn says_none(s: &str) -> bool {
+    match s.strip_prefix('无') {
+        Some(rest) => rest
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || "，,。.：:（(；;".contains(c)),
+        None => false,
+    }
+}
+
 /// Item 8: paths listed under `## 架构影响` of the spec. `None` when there
-/// is no such section, an empty list when it says "无".
+/// is no such section, an empty list when it says "无". Template examples
+/// inside HTML comments do not count.
 pub fn architecture_paths(spec: &str) -> Option<Vec<String>> {
+    let spec = strip_html_comments(spec);
     let mut lines = spec
         .lines()
         .skip_while(|l| !l.trim_start().starts_with("## 架构影响"));
@@ -102,6 +130,9 @@ pub fn architecture_paths(spec: &str) -> Option<Vec<String>> {
         if t.starts_with("## ") {
             break;
         }
+        if says_none(t) {
+            return Some(Vec::new());
+        }
         let item = t
             .strip_prefix("- [ ]")
             .or_else(|| t.strip_prefix("- [x]"))
@@ -109,7 +140,7 @@ pub fn architecture_paths(spec: &str) -> Option<Vec<String>> {
             .or_else(|| t.strip_prefix("- "))
             .map(str::trim);
         let Some(item) = item else { continue };
-        if item.starts_with('无') {
+        if says_none(item) {
             return Some(Vec::new());
         }
         let path = match item.strip_prefix('`') {
@@ -416,6 +447,17 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(architecture_paths("## 方案\n"), None);
+        // Examples left in the template's HTML comment are not items.
+        let spec = "## 架构影响\n<!-- 示例：\n- [ ] docs/adr/0007-async-export.md：选择异步\n没有影响时写\"无\" -->\n- [ ] `src/export.rs`：新增\n## 风险";
+        assert_eq!(architecture_paths(spec).unwrap(), vec!["src/export.rs"]);
+        assert_eq!(
+            architecture_paths("## 架构影响\n<!-- - [ ] a/b.md -->\n无，只改文案"),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            architecture_paths("## 架构影响\n无论导出多大都异步：\n- [ ] `src/export.rs`"),
+            Some(vec!["src/export.rs".to_string()])
+        );
     }
 
     #[test]
