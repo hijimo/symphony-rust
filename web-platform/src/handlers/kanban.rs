@@ -850,7 +850,7 @@ pub(crate) async fn build_stage_columns(
     project_path: &str,
     query: &StageKanbanQuery,
 ) -> Result<serde_json::Value, WebPlatformError> {
-    use crate::sdlc::kanban::{place_closed, place_open, track_of, StageColumn};
+    use crate::sdlc::kanban::{place_closed_with, place_open, track_of, StageColumn};
 
     let base = ListIssuesOptions {
         author: query.author.clone(),
@@ -995,7 +995,7 @@ pub(crate) async fn build_stage_columns(
             columns[idx(StageColumn::Maintain)]["issues"]
                 .as_array_mut()
                 .unwrap()
-                .push(card(i, place_closed()));
+                .push(card(i, place_closed_with(&i.labels)));
         }
     }
     // Code MRs → 部署; docs MRs are shown as links on issue cards.
