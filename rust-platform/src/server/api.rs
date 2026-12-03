@@ -86,6 +86,8 @@ pub struct RunningRow {
     pub started_at: String,
     pub last_event_at: Option<String>,
     pub tokens: TokensJson,
+    /// Credits the harness used in this run so far.
+    pub credit_used: f64,
 }
 
 /// A single retry queue row in the state response.
@@ -402,6 +404,7 @@ mod tests {
                     output_tokens: 800,
                     total_tokens: 2000,
                 },
+                credit_used: 1.5,
             }],
             retrying: vec![],
             codex_totals: CodexTotalsJson {

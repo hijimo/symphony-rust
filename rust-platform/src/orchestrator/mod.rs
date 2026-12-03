@@ -943,6 +943,9 @@ impl Orchestrator {
             if let Some(rate_limits) = update.rate_limits {
                 self.state.codex_rate_limits = Some(rate_limits);
             }
+            if let Some(credit) = update.credit_used {
+                entry.session.credit_used = credit;
+            }
         }
     }
 
@@ -1202,6 +1205,7 @@ fn running_row(issue_id: &str, entry: &RunningEntry) -> RunningRow {
             output_tokens: entry.session.codex_output_tokens,
             total_tokens: entry.session.codex_total_tokens,
         },
+        credit_used: entry.session.credit_used,
     }
 }
 
@@ -1453,6 +1457,54 @@ mod tests {
 
         orch.dispatch_candidates(issues);
         assert!(!orch.state.claimed.contains("1"));
+    }
+
+    #[tokio::test]
+    async fn harness_credit_reaches_the_running_row() {
+        let cancel = CancellationToken::new();
+        let mut orch = Orchestrator::new(DispatchConfig::default(), 300_000, 300_000, cancel);
+        let issue = Issue {
+            id: "1".to_string(),
+            identifier: "TEST-1".to_string(),
+            title: "Test".to_string(),
+            description: None,
+            priority: Some(1),
+            state: "In Progress".to_string(),
+            branch_name: None,
+            url: None,
+            labels: vec![],
+            blocked_by: vec![],
+            created_at: None,
+            updated_at: None,
+        };
+        orch.state.running.insert(
+            "1".to_string(),
+            RunningEntry {
+                worker_handle: tokio::spawn(async {}),
+                cancel_token: CancellationToken::new(),
+                identifier: "TEST-1".to_string(),
+                issue,
+                session: LiveSession::new("pending".to_string(), "0".to_string()),
+                retry_attempt: None,
+                started_at: Instant::now(),
+                started_at_utc: chrono::Utc::now(),
+                cancel_sent_at: None,
+            },
+        );
+        for credit in [0.25, 0.75] {
+            orch.on_codex_update(
+                "1",
+                CodexEventUpdate {
+                    event_type: Some("turn_completion".to_string()),
+                    credit_used: Some(credit),
+                    ..CodexEventUpdate::default()
+                },
+            );
+        }
+        // Events without credit keep the last value.
+        orch.on_codex_update("1", CodexEventUpdate::default());
+        let row = running_row("1", &orch.state.running["1"]);
+        assert_eq!(row.credit_used, 0.75);
     }
 
     struct NoopTracker;

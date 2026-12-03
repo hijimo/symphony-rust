@@ -840,7 +840,11 @@ fn pre_push_whitelist(base: &str) -> String {
 }
 
 /// Files that must never be committed from a `single_root` workspace.
-const SINGLE_ROOT_EXCLUDES: &[&str] = &["/.symphony-workspace.json", "/.symphony/"];
+const SINGLE_ROOT_EXCLUDES: &[&str] = &[
+    "/.symphony-workspace.json",
+    "/.symphony/",
+    "/.kiro/steering/symphony-org.md",
+];
 
 /// Initialize (or re-enter) a `single_root` checkout in place: the issue
 /// workspace root itself becomes the repository (self-verification design §4.2).

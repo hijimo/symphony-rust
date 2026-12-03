@@ -119,6 +119,8 @@ pub struct LiveSession {
     pub last_reported_output_tokens: u64,
     pub last_reported_total_tokens: u64,
     pub turn_count: u32,
+    /// Credits the harness reported for this run so far.
+    pub credit_used: f64,
 }
 
 impl LiveSession {
@@ -141,6 +143,7 @@ impl LiveSession {
             last_reported_output_tokens: 0,
             last_reported_total_tokens: 0,
             turn_count: 0,
+            credit_used: 0.0,
         }
     }
 
@@ -321,6 +324,8 @@ pub struct CodexEventUpdate {
     pub thread_id: Option<String>,
     /// Turn ID from the codex event.
     pub turn_id: Option<String>,
+    /// Credits used by the harness so far in this run (kiro reports no tokens).
+    pub credit_used: Option<f64>,
 }
 
 /// Events received by the orchestrator event loop.

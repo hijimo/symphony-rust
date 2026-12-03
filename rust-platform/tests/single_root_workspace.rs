@@ -118,6 +118,7 @@ async fn fresh_workspace_is_checked_out_at_root_and_reused() {
     assert_eq!(git(&ws, &["status", "--porcelain"]), "");
     let exclude = std::fs::read_to_string(ws.join(".git/info/exclude")).unwrap();
     assert!(exclude.contains("/.symphony-workspace.json"));
+    assert!(exclude.contains("/.kiro/steering/symphony-org.md"));
     // Full clone (no partial-clone promisor), remote without credentials,
     // and no pre-push hook / repo-level credential override.
     assert_eq!(

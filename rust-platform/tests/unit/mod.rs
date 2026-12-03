@@ -1,6 +1,5 @@
 //! Unit test modules for Symphony platform adapter.
 
-mod codex_protocol_tests;
 mod config_tests;
 mod orchestrator_tests;
 mod prompt_tests;

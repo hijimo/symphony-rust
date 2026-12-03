@@ -136,6 +136,16 @@ pub fn proxy_command(program: &str) -> Command {
     command
 }
 
+/// Like [`proxy_command`], but the child sees only `env` (plus the proxy
+/// variables). Used for the harness and its client-terminal commands.
+pub fn proxy_command_with_env(program: &str, env: &[(String, String)]) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear();
+    command.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    EffectiveProxyConfig::from_env().apply_to_command(&mut command);
+    command
+}
+
 pub fn redact_proxy_url(value: &str) -> String {
     let Ok(mut url) = reqwest::Url::parse(value) else {
         return "<invalid proxy url>".to_string();

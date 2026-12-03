@@ -158,6 +158,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // root, so directories of issues that are running elsewhere are kept.
     symphony_platform::agent::validation::cleanup_e2e_idle(&service_config.workspace_root);
 
+    // End harness and terminal process groups left by a crashed instance
+    // before anything is dispatched (design §5.4).
+    let reaped =
+        symphony_platform::agent::terminal::reap_leftover_groups(&service_config.workspace_root)
+            .await;
+    if reaped > 0 {
+        tracing::warn!(
+            groups = reaped,
+            "ended process groups left by an earlier run"
+        );
+    }
+
     // Startup workspace cleanup (SPEC Section 8.6)
     // In a full integration, terminal issue identifiers would come from the tracker.
     // For now, call with empty list to establish the pattern.
@@ -208,7 +220,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     // 13. Build the Orchestrator
-    let stall_timeout_ms = service_config.codex.stall_timeout_ms;
+    let stall_timeout_ms = service_config.harness.stall_timeout_ms;
     let max_retry_backoff_ms = service_config.max_retry_backoff_ms;
     let mut orchestrator = Orchestrator::new(
         dispatch_config,
