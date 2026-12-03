@@ -242,6 +242,15 @@ pub async fn spawn_symphony(
             if let Some(ref host) = project.platform_host {
                 cmd.env("GITLAB_HOST", host);
             }
+            // Approval records (design §3.4, appendix D.2).
+            cmd.env(
+                "SYMPHONY_WEB_URL",
+                crate::sdlc::requirement::internal::web_url(),
+            );
+            cmd.env(
+                "SYMPHONY_INTERNAL_TOKEN",
+                crate::sdlc::requirement::internal::token(encryption_key, project.id),
+            );
         }
         Platform::GitHub => {
             cmd.env("GITHUB_TOKEN", &token);

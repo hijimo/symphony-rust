@@ -13,7 +13,7 @@ use utoipa_swagger_ui::SwaggerUi;
 use crate::auth::middleware::{jwt_auth, require_admin};
 use crate::handlers::{
     admin_config, admin_users, ai_generate, alerts, auth, change_docs, concurrency, contributors,
-    gate_approvers, issue_mrs, issues, kanban, merge_requests, network_proxy, org_config, overview,
+    gate_approvers, internal_api, issue_mrs, issues, kanban, merge_requests, network_proxy, org_config, overview,
     project_members, project_repos, project_service, project_workflow, projects, signals,
     token_validation, user_profile,
 };
@@ -436,6 +436,14 @@ pub fn create_router_with_static_dir(state: AppState, static_dir: Option<PathBuf
             crate::signals::MAX_BODY_BYTES,
         ));
 
+    // rust-platform's internal API (per-project bearer token, no JWT).
+    let internal_routes = Router::new()
+        .route("/internal/v1/approvals", get(internal_api::approvals))
+        .route(
+            "/internal/v1/approvals/invalidate",
+            post(internal_api::invalidate),
+        );
+
     // Phase 4: SSE endpoint (uses ticket auth, no JWT middleware)
     let sse_routes = Router::new().route(
         "/api/admin/concurrency/events",
@@ -452,6 +460,7 @@ pub fn create_router_with_static_dir(state: AppState, static_dir: Option<PathBuf
         .merge(sse_routes)
         .merge(workbench_ws_routes)
         .merge(ingest_routes)
+        .merge(internal_routes)
         .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
         .with_state(state);
 

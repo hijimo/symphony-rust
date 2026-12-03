@@ -475,6 +475,19 @@ mod tests {
         );
     }
 
+    /// web-platform (`sdlc::requirement::anchor`) asserts the same vectors.
+    #[test]
+    fn hashes_match_web_platform_vectors() {
+        assert_eq!(
+            anchor_hash("## 验收标准\r\n- [x] one  \r\n- [ ] two\r\n\r\n"),
+            "sha256:6440d5938a5ce35427fe445538bbd66a5c4403e069c5cd57ca8531bf24583abc"
+        );
+        assert_eq!(
+            anchor_hash("<!-- symphony:tasks -->\nplan\n---\n#7 A\n#9 B"),
+            "sha256:3a2c48d47787790aa1f8c6c69bf288549bf0364dda36338c48ff7f8ba5e7ba46"
+        );
+    }
+
     #[test]
     fn records_parse_with_defaults_and_answer_questions() {
         let r: ApprovalRecords = serde_json::from_str(

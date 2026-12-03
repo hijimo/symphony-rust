@@ -10,6 +10,7 @@ pub mod metrics;
 pub mod model;
 pub mod org_config;
 pub mod platform;
+pub mod requirement;
 pub mod service;
 pub mod state;
 pub mod store;

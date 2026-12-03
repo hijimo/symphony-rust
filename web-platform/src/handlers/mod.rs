@@ -7,6 +7,7 @@ pub mod change_docs;
 pub mod concurrency;
 pub mod contributors;
 pub mod gate_approvers;
+pub mod internal_api;
 pub mod issue_mrs;
 pub mod issues;
 pub mod kanban;

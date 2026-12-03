@@ -3,6 +3,9 @@
 }
 
 symphony.example.com {
+    # rust-platform calls the internal API on loopback; never expose it.
+    respond /internal/* 404
+
     reverse_proxy 127.0.0.1:3000
 
     header {
