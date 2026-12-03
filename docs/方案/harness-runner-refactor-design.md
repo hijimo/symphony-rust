@@ -1,7 +1,7 @@
 # Symphony 重构方案：需求入口 + 调度监测，开发交给 Harness
 
-> 状态：已确认。P0、P1 已完成（P1 实测见附录 C.8），下一步进入 P2。
-> 决策见附录 A，已知并接受的风险见附录 B，实测记录见附录 C。
+> 状态：已确认。P0、P1、P2 已完成（实测与测试结果见附录 C.8、C.9），下一步进入 P3。
+> 决策见附录 A，已知并接受的风险见附录 B，实测记录见附录 C，标记、接口与配置约定见附录 D。
 
 ## 目录
 
@@ -20,6 +20,7 @@
 - 附录 A：决策记录
 - 附录 B：已知并接受的风险
 - 附录 C：实测记录
+- 附录 D：标记、接口与配置约定
 
 ## 1. 背景与目标
 
@@ -187,6 +188,7 @@ stateDiagram-v2
 - **`symphony/blocked`**：agent 需要人决策时，在 issue 上留言提问，加上这个 label 后退出。解除方式有两种：
   - 在收件箱回答：Symphony 把回答作为评论写入 issue（注明回答人），然后去掉 label；
   - 在 GitLab 直接评论：label 加上之后，出现非 Symphony 身份发的新评论，下一次轮询时 Symphony 去掉 label。Symphony 与 harness 使用 token 所属账户的身份，这个账户本人的评论无法和 Symphony 区分，所以他需要通过收件箱回答。
+  - 因审批内容变化而加的 `symphony/blocked`（带 `<!-- symphony:approval-blocked -->` 评论，3.4）不能用评论解除，只能在收件箱"接受变更"或"退回"。
 - **`symphony/failed`**：同一阶段组连续失败达到上限（5.6），由 Symphony 加上，停止派发。收件箱提供三个处理动作：重试（清零计数并去掉 label）、退回到某一阶段、取消需求。
 
 orchestrator 只派发同时满足以下条件的 issue：open、`issue_type=issue`、带派发状态 label、不带 `symphony/blocked` 和 `symphony/failed`、通过派发前核对（3.4）。
@@ -199,7 +201,7 @@ orchestrator 只派发同时满足以下条件的 issue：open、`issue_type=iss
 |---|---|---|
 | `track:full` | Intent | 默认 |
 | `track:plan` | Plan | G3 审批人在新建需求时选择。Symphony 记录豁免 G1、G2 |
-| `track:fast` | Todo | 两种来源：Symphony 自己创建的 issue（项目接入、每月巡检）；或者 issue 带有项目设置白名单内的 label（如 `hotfix`），并且该 label 由 G3 审批人添加（通过 GitLab label 事件 API 核对）。Symphony 记录豁免 G1 到 G3 |
+| `track:fast` | Todo | 两种来源：Symphony 自己创建的 issue（项目接入、每月巡检）；或者 issue 带有项目设置白名单内的 label（WORKFLOW `gate.fast_labels`，如 `hotfix`），并且该 label 由 G3 审批人添加（通过 GitLab label 事件 API 核对；token 所属账户添加的不算，没配 G3 审批人时其他项目成员添加即可）。Symphony 记录豁免 G1 到 G3 |
 
 ### 3.2 状态迁移由谁执行
 
@@ -240,10 +242,13 @@ orchestrator 只派发同时满足以下条件的 issue：open、`issue_type=iss
 | G2 | `symphony:spec` 评论正文 |
 | G3 | `symphony:tasks` 评论正文 + 子 Task 列表（iid 和标题） |
 
-- 计算 hash 前先规范化：换行统一为 LF，去掉行尾空白，`[x]` 统一为 `[ ]`。勾选验收标准不会改变 hash。
+- 计算 hash 前先规范化：换行统一为 LF，去掉行尾空白，`[x]`、`[X]` 统一为 `[ ]`，去掉首尾空行。hash 写作 `sha256:<十六进制>`。勾选验收标准不会改变 hash。
+- G2 取最早一条含 `<!-- symphony:spec -->` 的评论；G3 取最早一条含 `<!-- symphony:tasks -->` 的评论，规范化后接一行 `---`，再按 iid 升序每个子 Task 一行 `#<iid> <标题>`。web-platform 批准时必须按同样的规则计算（附录 D）。
 - 准入检查写在单独的评论里，不在任何锚点范围内，可以随时重新生成。
 - 开发进度写在 workpad 评论里，不写在 Task 清单评论里。
 - 批准时：记录 hash，发一条快照评论（包含被批准内容的全文），改 label，写 `flow_events`。
+
+**审批记录的读取**：审批记录只存在 web-platform 的数据库里，GitLab 上的快照评论和 label 都不作为授权依据（快照评论任何项目成员都能伪造）。rust-platform 派发前通过 web-platform 的内部接口读取（附录 D.2），用 web-platform 启动时传入的 `SYMPHONY_WEB_URL` 和 `SYMPHONY_INTERNAL_TOKEN`；后者不传给 harness。读不到审批记录时不派发，收件箱出现系统告警。仅开发环境可以在 WORKFLOW 中设 `gate.enforce: false`，此时所有关卡视为豁免。
 
 **核对时机**：派发前、合并器执行前、打开审批页时，不常驻轮询。
 
@@ -465,7 +470,7 @@ worker 的 tokio task 被 abort 时（包括在第 3 步的等待中被 abort）
 
 spec 和 plan 阶段：
 - 本次运行的 pre-push hook 拒绝一切推送；
-- 运行结束后检查 `git status`，有本地改动时丢弃，并在 issue 上提示；
+- 运行结束后检查 `git status` 和 HEAD，有本地改动或新提交时，重置到运行开始时的 HEAD 并清除未跟踪文件（`.git/info/exclude` 中的 Symphony 文件保留），然后在 issue 上用 `<!-- symphony:discarded -->` 评论列出被丢弃的内容；不计失败；
 - 这两个阶段仍需要 GitLab 写权限（写评论、建 Task、改 label），所以只读只覆盖代码仓库，不覆盖 GitLab API（附录 B）。
 
 ### 5.6 结束原因、进展与失败
@@ -489,7 +494,8 @@ spec 和 plan 阶段：
 **失败计数**：
 - 按 (issue, 阶段组) 计数。阶段组分为 spec、plan、开发三组，Todo、In Progress、Merging 共用开发组。
 - 持久化在 rust-platform 的状态文件中，重启不丢失。
-- 只有审批通过、人工去掉 `symphony/failed`、在收件箱点击重试时清零。agent 改 label 不清零。
+- 只有审批通过（审批记录与上次计数时不同）、人工去掉 `symphony/failed`、在收件箱点击重试（同样是去掉 label）、最终 MR 合并时清零。成功的运行和 agent 改 label 都不清零，所以计数在两次清零之间累计。
+- workspace 准备失败（checkout、hook，多为 GitLab 或网络问题）和 kiro 标为 `TRANSIENT` 的错误只按退避重试，不计数。
 - 达到 `max_consecutive_failures` 时加 `symphony/failed`，进收件箱。
 
 **登录过期**：
@@ -502,13 +508,15 @@ spec 和 plan 阶段：
 ### 5.7 派发顺序与并发
 
 - 派发排序：阶段靠前的（spec、plan）优先于开发阶段；同阶段按优先级和创建时间。
-- 继续使用现有的 `max_concurrent_agents` 和 `max_concurrent_agents_by_state`，可以给 spec、plan 阶段预留槽位，避免长时间运行的开发阶段占满槽位。
+- 继续使用现有的 `max_concurrent_agents` 和 `max_concurrent_agents_by_state`（键与状态 label 的规范化形式一致，如 `in_progress`、`doc:spec`）。需要给 spec、plan 留出余量时，用 `max_concurrent_agents_by_state` 限制 `in_progress`。
+- 合并器在 orchestrator 的事件循环内执行，不占用槽位。
 - 同一父 Issue 同时只有一个 worker。需求内 Task 的并行由 harness 内部调度。
 
 ### 5.8 运行记录
 
 - rust-platform 为每次运行写一份记录文件，内容包括：开始和结束时间、结束原因、活动摘要、执行过的终端命令（命令文本、退出码、耗时、输出末尾 64 KB）、credit 用量、上下文加载清单。
-- 写入前做脱敏：使用 `content.rs` 的密钥规则，并把本次注入的凭证值精确替换掉。
+- 写入前做脱敏：使用与 web-platform `signals::sanitize` 相同的密钥规则，并把本次运行环境中名称含 `TOKEN`、`SECRET`、`PASSWORD`、`PASSWD`、`API_KEY`、`PRIVATE` 的变量值精确替换掉。
+- 记录文件在 `<workspace_root>/.symphony/runs/<issue>/`，启动时和每次写入时清理 30 天前的记录。
 - 记录通过 `/api/v1/runs?issue=<iid>` 暴露，web-platform 拉取后入库，供需求详情页展示。保留 30 天，只有项目成员可以查看。
 
 ### 5.9 稳定性问题对照
@@ -540,11 +548,11 @@ spec 和 plan 阶段：
 不满足时不派发开发阶段，并在收件箱告警：
 
 - 默认分支是受保护分支，push 权限为 No one 或 Maintainer；
-- 配置了 harness token 时，它的角色不高于 Developer。没配置时，在项目页面标注"agent 与合并器使用同一身份"（附录 B）。
+- 配置了 harness token 时，它的角色不高于 Developer。没配置时，在项目页面标注"agent 与合并器使用同一身份"（附录 B）。harness token 的项目设置在 P4 加入，这一条随之实现；P2 只检查分支保护，结果缓存 5 分钟。
 
 ### 6.2 触发与机械检查
 
-**触发**：issue 进入 `Merging`。合并器通过 workpad 中登记的集成分支（`<!-- symphony:integration branch=... -->`）找到最终 MR；单 Task 需求则找描述中含 `Closes #<iid>`、目标为默认分支的 MR。
+**触发**：issue 进入 `Merging`。合并器在 orchestrator 的每次轮询中执行，不占用槽位。它在每个可写仓库中，按 issue 评论里最后登记的集成分支（`<!-- symphony:integration branch=... -->`）找最终 MR；没有登记集成分支（单 Task 需求）时，找描述中含 `Closes #<iid>`、目标为默认分支的 MR。没有改动的仓库没有最终 MR，跳过；一个都没找到时按第 2 项退回。
 
 **机械检查**，依次执行：
 
@@ -560,7 +568,12 @@ spec 和 plan 阶段：
 | 8 | 有 spec 且"架构影响"不是"无"时，清单中列出的每个文件路径都出现在 MR 的改动里 | 回到 In Progress |
 | 9 | diff 没有触及受保护路径 | 进入 Merge Review，由人确认 |
 
-- **受保护路径**默认包括：`AGENTS.md`、`AGENTS.override.md`、`.kiro/**`、CI 配置文件、项目设置中声明的验证入口文件和覆盖率配置。项目可以在设置中追加。
+- 第 4 项的 sha 可以是完整 sha，也可以是不少于 7 位的前缀。
+- 第 5 项：`success`、`skipped`、`manual` 视为通过；`failed`、`canceled` 退回；其他状态（`running`、`pending` 等）或 head 的 pipeline 尚未出现时等待，下次轮询再查。
+- 第 6 项：trailer 的键不区分大小写。测试 subagent 后续带 trailer 的提交可以继续修改这些测试文件。
+- 第 8 项：取"架构影响"一节中每个列表项开头的路径（可以用反引号括起），截掉 `§`、`：` 之后的说明；该节写"无"时跳过。
+- **受保护路径**默认包括：`AGENTS.md`（任何目录下）、`AGENTS.override.md`、`.kiro/**`、`.gitlab-ci.yml`、`.github/workflows/**`。项目设置中的验证入口文件和覆盖率配置通过 WORKFLOW 的 `gate.protected_paths` 追加。规则：`dir/**` 匹配目录下所有文件，不含 `/` 的文件名匹配任何目录下的同名文件，其余精确匹配。
+- **Merge Review 的确认**：Maintainer 在收件箱确认后，web-platform 记录被确认的 MR head sha（审批记录的 `merge_confirmations`），并把 label 改回 Merging。合并器只对确认过的 head 跳过第 9 项；之后有新提交需要重新确认。
 - 全部通过后，用 owner token 按 MR head sha 合并（`sha` 参数）。Issue 由 `Closes #` 关闭；没有自动关闭时由合并器关闭。
 - 合并器的"回到 In Progress"计入开发阶段组的失败计数，防止合并反复失败形成死循环。
 - multi_repo 布局下，每个可写仓库各有一个最终 MR，合并器检查全部通过后按 `merge_after` 顺序合并。某个仓库中途合并失败时，已合并的保留，issue 回到 In Progress，并评论哪些已合并。
@@ -814,7 +827,7 @@ flowchart TB
 | P0 ✅ | 实测 kiro-cli acp，核实重试上限 | 已完成，见附录 C |
 | 第 0 步 | 跑现有测试基线。部署机器是干净的环境，个人配置检测在部署时按上线条件核对 | 记录基线中原本就失败的测试 |
 | P1 ✅ | `AcpClient` 替换 `CodexClient`；进程模型；运行环境；第 12 章中与 kiro 相关的待验证项 | 用假 ACP server 的单元和集成测试通过；第 11 章中与进程相关的前 5 个场景通过。已完成，见附录 C.8 |
-| P2 | 稳定性问题 S1 到 S15；派发前核对与运行后校验；失败计数与进展检查；合并器 | 第 11 章其余场景用模拟数据通过 |
+| P2 ✅ | 稳定性问题 S1 到 S15；派发前核对与运行后校验；失败计数与进展检查；合并器 | 第 11 章其余场景用模拟数据通过。已完成，见附录 C.9 |
 | P3 | org-config 全部内容（组织层规则、阶段 prompt、兜底 AGENTS.md、模板、skill）；AGENTS.md 分层注入；项目接入与每月巡检 issue | 真实 kiro 在测试项目上跑通 spec、plan、开发三个阶段，产出最终 MR 并进入 Merging |
 | P4 | 关卡改为 issue 承载；新建需求、收件箱、需求详情、退回与取消；告警信号生成需求 | 从提需求到需求合并，全程不需要打开 GitLab 页面 |
 | P5 | 删除第 9 章列出的旧代码；数据库迁移 | 仓库中不再引用 codex、`docs/changes`、validation gate |
@@ -917,6 +930,11 @@ P1 中实测的结论见附录 C.8：
 | 41 | 现有的 codex skills（symphony-commit、push、pull、land）不迁移：commit、push、pull 的规范并入组织层 AGENTS.md，land 由合并器取代。`deploy/codex-skills/` 由 Docker 镜像引用，随 Docker 一起在后续版本处理 | 6、9.4 |
 | 42 | multi_repo 下继续由 Symphony 把子目录仓库的 AGENTS.md 注入 prompt，因为 kiro 不加载它们 | 7.1、附录 C.8 |
 | 43 | Rust 侧的环境变量用排除名单（`KIRO_*` 等），白名单由 web-platform 启动 rust-platform 时负责 | 5.1 |
+| 44 | 审批记录由 rust-platform 通过 web-platform 内部接口读取；读不到时不派发（fail closed） | 3.4、附录 D.2 |
+| 45 | 同一账户内无法区分 agent 和 Symphony：label 事件、评论由 token 所属账户产生的算作 agent，其他账户的算作人 | 3.1、3.2 |
+| 46 | workspace 准备失败和 kiro 的 `TRANSIENT` 错误不计失败；成功的运行不清零失败计数 | 5.6 |
+| 47 | 合并器在 orchestrator 事件循环内执行，不占槽位；Merge Review 的确认按 MR head sha 记录 | 6.2 |
+| 48 | 新流程只对 GitLab 启用；GitHub、Gitea、Linear 保持原有调度逻辑，不支持新流程 | 1.4 |
 
 ## 附录 B：已知并接受的风险
 
@@ -928,6 +946,8 @@ P1 中实测的结论见附录 C.8：
 | 部署账户的 Kiro 登录被退出或过期时，Symphony 停止派发 | 使用团队通用的 Kiro 登录（决策 33） | 5.6 登录过期处理：停止派发、告警、自动恢复 | 远程沙箱中使用独立的登录 |
 | spec、plan 阶段通过 GitLab API 写入代码 | 只读只覆盖本地仓库（5.5） | 依靠规则和运行后 label 校验 | 只读阶段使用 Reporter 角色的 token |
 | agent 修改工作分支上的 AGENTS.md，影响自己后续的行为 | kiro 加载 workspace 中的 AGENTS.md | `instruction_guard` 在 issue 上提示；合入默认分支前要经过 Merge Review | — |
+| token 所属账户本人在 GitLab 上改 label，被当作 agent 的改动回滚 | 同一账户无法区分人和 agent（决策 45） | 运行期间该账户本人不要直接改 label，改在收件箱操作 | 使用 harness token 后按账户区分 |
+| agent 在本机调用 rust-platform 的 `/api/v1/resume` 或读到 `SYMPHONY_INTERNAL_TOKEN` | 以部署账户运行、不加沙箱；接口只监听 127.0.0.1 | 内部 token 不传给 harness；接口只影响派发暂停，不能写审批 | 远程执行沙箱 |
 
 ## 附录 C：实测记录
 
@@ -1050,3 +1070,106 @@ P1 中实测的结论见附录 C.8：
 - lib 单元测试从 237 个变为 254 个（新增 acp_client、terminal、harness_env、org_rules 等测试，删除 codex_client、ai_review 和 review/teamwork 配置的测试）。
 
 `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings` 通过。P1 没有改动 web-frontend，未重跑前端测试。
+
+
+### C.9 P2 测试结果
+
+第 11 章第 6 到 17 个场景都用模拟数据自动化：`MemoryFlowApi` 同时充当 GitLab 的轮询接口和流程接口，脚本化的 launcher 代替 harness 运行（`rust-platform/tests/flow_scenarios_test.rs`，共 36 个测试）。
+
+| 场景 | 测试 |
+|---|---|
+| 6 kiro-cli 启动失败 | `three_failures_in_a_stage_group_add_symphony_failed` |
+| 7 登录过期 | `lost_login_pauses_all_dispatch_without_counting_failures`、`a_successful_login_check_resumes_dispatch` |
+| 8 GitLab 5xx | `gitlab_errors_skip_the_poll_and_leave_running_work_alone` |
+| 9 连续 3 次没有进展 | `three_runs_without_progress_count_one_failure`、`a_run_that_pushes_or_comments_is_progress` |
+| 10 运行中关闭、改状态、加 blocked | `changes_during_a_run_cancel_it_within_one_poll_without_counting` |
+| 11 spec 阶段直接改成 Todo | `an_illegal_stage_change_by_the_agent_is_rolled_back_and_counted` |
+| 12 没有 G3 审批的 Todo | `todo_without_g3_is_blocked_and_reported` |
+| 13 G3 之后修改 intent | `intent_changed_after_g3_blocks_development_without_rollback` |
+| 14 测试文件被篡改 | `tampered_tests_send_the_issue_back_and_count` |
+| 15 最终 MR 修改 AGENTS.md | `protected_paths_go_to_merge_review_until_a_person_confirms` |
+| 16 最终 MR 落后默认分支 | `a_final_mr_behind_the_default_branch_is_sent_back` |
+| 17 合并后关闭但仍带 In Progress | `closed_issue_with_a_dispatch_label_is_not_dispatched_again` |
+
+另外覆盖了：Todo 改为 In Progress、spec/plan 优先派发、多个阶段 label 的告警、去掉 `symphony/failed` 清零、`TRANSIENT` 不计数、同一命令两次超时、卡死计数、人的改动不回滚、spec/plan 派发前审批失效退回 Review、fast track label、重新审批清零、分支保护、审批记录读不到、评论解除 blocked、pipeline 等待、验证证据/子 Task/架构影响三项检查、multi_repo 部分合并失败、只读阶段丢弃改动的评论。
+
+GitLab 和 web-platform 接口的请求形状用 wiremock 测试（`tests/flow_gitlab_api_test.rs`、`tests/gitlab_dispatch_api_test.rs`）。只读阶段的 pre-push、丢弃改动和运行记录脱敏，在真实 git 仓库和假 ACP server 上经过完整的 runner 测试（`self_verification_runner.rs` 的 `read_only_stage_discards_changes_and_writes_a_redacted_run_record`）。
+
+**全量测试**：`cargo test --workspace --no-fail-fast`，78 个测试目标，1476 个通过，1 个失败，61 个忽略。失败的仍是基线中的 `partial_clone_checkout_authenticates_lazy_blob_fetch`。与 P1 相比，新增 74 个通过（lib 单元测试 254 → 279，三个新测试目标 48 个，runner 测试 1 个），新增 3 个忽略（`real_kiro_acp`，需要已登录的 kiro-cli，本机手动运行通过）。`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings` 通过。P2 没有改动 web-frontend 和 web-platform。
+
+**尚未覆盖**：
+- 审批记录接口由 P4 在 web-platform 中实现，P2 只有契约测试。在那之前，真实运行需要 `gate.enforce: false`。
+- 真实 GitLab 上的合并器、GraphQL 子 Task 查询、分支保护查询只经过 wiremock 测试，P3 在测试项目上验证。
+- harness token 的角色检查（6.1）随 P4 的项目设置实现。
+
+## 附录 D：标记、接口与配置约定
+
+P2 实现后固定下来的约定。P3 的组织层规则和阶段 prompt、P4 的 web-platform 都按这里实现。
+
+### D.1 GitLab 上的标记
+
+| 标记 | 写入者 | 位置 | 含义 |
+|---|---|---|---|
+| `<!-- symphony:spec -->` | harness（spec 阶段） | 评论 | spec 正文；G2 锚点取最早一条 |
+| `<!-- symphony:tasks -->` | harness（plan 阶段） | 评论 | Task 清单；G3 锚点取最早一条 |
+| `<!-- symphony:integration branch=<分支> -->` | harness（开发阶段） | workpad 评论 | 登记集成分支；取最后一次登记 |
+| `<!-- symphony:verify sha=<sha> result=pass -->` | harness | 最终 MR 描述 | 验证证据，sha 为验证过的提交 |
+| `Symphony-Test: <task-iid>` | 测试 subagent | 提交 trailer | 测试先行的提交 |
+| `Symphony-Run: <run_id>` | harness | 提交 trailer、评论末尾 | 关联运行记录 |
+| `<!-- symphony:failed group=<组> count=<n> -->` | Symphony | 评论 | 加上 `symphony/failed` 的原因 |
+| `<!-- symphony:illegal-transition from=<label> -->` | Symphony | 评论 | 回滚了 harness 不允许的 label 变更 |
+| `<!-- symphony:approval-blocked gates=G1,G3 -->` | Symphony | 评论 | 开发阶段审批失效，只能在收件箱解除 |
+| `<!-- symphony:gate-reverted gate=<关卡> -->` | Symphony | 评论 | spec/plan 派发前审批失效，已退回 Review |
+| `<!-- symphony:merge-check item=<n> -->` | Symphony | 评论 | 合并器第 n 项检查没有通过（9 为进入 Merge Review，10 为合并请求失败） |
+| `<!-- symphony:merged -->` | Symphony | 评论 | 已合并的最终 MR 列表 |
+| `<!-- symphony:discarded -->` | Symphony | 评论 | 只读阶段被丢弃的本地改动 |
+
+Symphony 自己的评论不计入进展指纹（5.6）。
+
+### D.2 web-platform 内部接口（P4 实现）
+
+rust-platform 读取 `SYMPHONY_WEB_URL`、`SYMPHONY_INTERNAL_TOKEN` 两个环境变量，请求头为 `Authorization: Bearer <token>`。
+
+`GET /internal/v1/approvals?project=<GitLab 项目路径>&iid=<issue iid>`，返回 200：
+
+```json
+{
+  "track": "full",
+  "exempt": ["G1", "G2"],
+  "gates": [
+    {"gate": "G3", "content_hash": "sha256:…", "approved_by": "alice", "approved_at": "2026-12-01T00:00:00Z"}
+  ],
+  "approvers": {"G3": ["alice"]},
+  "merge_confirmations": ["<MR head sha>"]
+}
+```
+
+- `gates` 只列仍然有效的审批；`exempt` 是按 track 豁免的关卡；`approvers` 缺省或为空表示项目成员都能审批。
+- 没有任何记录时返回 404，rust-platform 按 `track: full`、无审批处理。
+- 其他状态码或连接失败：不派发，`/api/v1/state` 的 `alerts` 中出现 `approvals_unavailable`。
+
+`POST /internal/v1/approvals/invalidate`，body 为 `{"project": "...", "iid": 5, "from_gate": "G2", "reason": "..."}`：使 `from_gate` 及之后的审批失效，成功返回 2xx。
+
+### D.3 rust-platform 状态接口
+
+| 接口 | 内容 |
+|---|---|
+| `GET /api/v1/state` | 新增 `dispatch_paused`（登录失效原因，正常时不出现）和 `alerts`：`{issue_id, kind, message, since}`，`issue_id` 为空表示系统告警。`kind` 有 `login_lost`、`approvals_unavailable`、`branch_protection`、`label_conflict`、`approval_mismatch`。running 行新增 `credit_used` |
+| `POST /api/v1/resume` | 收件箱的"恢复"：登录修好后恢复派发 |
+| `GET /api/v1/runs?issue=<iid>&limit=<n>` | 运行记录，新的在前，默认 50 条（5.8） |
+
+### D.4 WORKFLOW 配置
+
+| 键 | 默认值 | 说明 |
+|---|---|---|
+| `agent.command` 等 `agent.*` | 见 5.2 | — |
+| `agent.login_check_command` | `kiro-cli whoami` | 派发暂停期间每 5 分钟执行一次 |
+| `gate.enforce` | `true` | `false` 仅用于开发环境，所有关卡视为豁免 |
+| `gate.fast_labels` | 空 | fast track 白名单 label（3.1） |
+| `gate.protected_paths` | 空 | 在默认受保护路径之外追加（6.2） |
+
+GitLab 项目的 `tracker.active_states` 不再生效，派发状态固定为 `doc:spec`、`doc:plan`、`Todo`、`In Progress`、`Merging`。
+
+### D.5 rust-platform 本地文件
+
+均在 `<workspace_root>/.symphony/` 下：`state/<issue>.json`（失败计数、进展指纹），`runs/<issue>/`（运行记录），`locks/`（issue lock），以及每个 workspace 内的 `.symphony/run.json`（进程组登记）。
