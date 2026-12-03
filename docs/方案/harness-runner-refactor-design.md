@@ -1,6 +1,6 @@
 # Symphony 重构方案：需求入口 + 调度监测，开发交给 Harness
 
-> 状态：已确认。P0、P1、P2 已完成（实测与测试结果见附录 C.8、C.9），下一步进入 P3。
+> 状态：已确认。P0 到 P3 已完成（实测与测试结果见附录 C.8 到 C.10），下一步进入 P4。
 > 决策见附录 A，已知并接受的风险见附录 B，实测记录见附录 C，标记、接口与配置约定见附录 D。
 
 ## 目录
@@ -229,6 +229,8 @@ orchestrator 只派发同时满足以下条件的 issue：open、`issue_type=iss
 - 里程碑在 intent 阶段设置，plan 阶段只核对、不修改。
 - G3 要求修改时，plan 阶段的 agent 复用或关闭已建的子 Task，使子 Task 列表与 Task 清单一致。
 - WORKFLOW.md 为 Spec、Plan、开发三个派发阶段各配置一份 prompt，Todo 与 In Progress 共用开发阶段的 prompt。prompt 只说明本阶段要做什么、完成后改成什么 label，具体做法由 AGENTS.md 规定。
+  - 格式：正文用单独一行的 `<!-- symphony:prompt stage=spec -->`、`stage=plan`、`stage=dev` 分成三段，第一个标记之前的文字是三个阶段共用的前言。出现标记时三段必须齐全；没有标记时整段正文用于所有阶段（GitHub、Gitea 的旧模板）。
+  - web-platform 生成的 GitLab WORKFLOW 模板（`web-platform/src/templates/workflow_gitlab.md`）已按这个格式提供三段 prompt。
 
 ### 3.4 审批与核对
 
@@ -387,9 +389,9 @@ spec 模板由 org-config 提供，必须包含"架构影响"一节（7.4、8.4�
 
 - **运行账户**：第一期不建专用账户，rust-platform（orchestrator）和它启动的 kiro-cli 以部署机器上的 macOS 账户运行，使用团队通用的 Kiro 账号登录。部署机器是干净的环境，账户的 `~/.kiro/` 下没有个人 steering、skills、MCP 和自定义 agent；如果有，会被 kiro 一并加载（附录 C）。
 - **个人配置检测**：每次运行时，Symphony 根据 v3 的上下文加载清单（5.2）检查是否加载了组织层和仓库层以外的文件，例如 `~/.kiro/steering/*`、`~/.kiro/skills/*`。发现时写入运行记录，并在收件箱告警，不阻止运行。
-- **组织层规则**：不写入 `~/.kiro/steering/`，避免覆盖账户下的其他内容。每次派发前，Symphony 把 org-config 的组织层规则写入 workspace 的 `.kiro/steering/symphony-org.md`，并加入 `.git/info/exclude`，不会被提交（7.1）。
+- **组织层规则**：不写入 `~/.kiro/steering/`，避免覆盖账户下的其他内容。每次派发前，Symphony 把规则写入 workspace 的 `.kiro/steering/symphony-org.md`，并加入 `.git/info/exclude`，不会被提交（7.1）。
 - **MCP**：项目需要的 MCP server 在项目设置中配置，Symphony 在 `session/new` 的 `mcpServers` 参数中传入。
-- **环境变量**：web-platform 启动 rust-platform 时已经按白名单传入环境变量（`HOME`、`PATH`、`LANG`、`TMPDIR`、GitLab 凭证等）。rust-platform 在此基础上去掉 `KIRO_*`、`CODEX_*`、`Q_*`、`RUST_LOG`、`SYMPHONY_ORG_CONFIG_SHA`，再加入本次运行的 `SYMPHONY_RUN_ID` 等变量，kiro-cli 和它请求执行的终端命令只拿到这份环境。继承 `KIRO_*` 等变量会改变 kiro 的认证路径，导致"未登录"错误（附录 C）。
+- **环境变量**：web-platform 启动 rust-platform 时已经按白名单传入环境变量（`HOME`、`PATH`、`LANG`、`TMPDIR`、GitLab 凭证等），并用 `SYMPHONY_ORG_CONFIG_DIR` 指向项目使用的组织规则版本的导出目录。rust-platform 在此基础上去掉 `KIRO_*`、`CODEX_*`、`Q_*`、`RUST_LOG`、`SYMPHONY_ORG_CONFIG_SHA`、`SYMPHONY_ORG_CONFIG_DIR`，再加入本次运行的 `SYMPHONY_RUN_ID` 等变量，kiro-cli 和它请求执行的终端命令只拿到这份环境。继承 `KIRO_*` 等变量会改变 kiro 的认证路径，导致"未登录"错误（附录 C）。`GITLAB_HOST` 是 `http://` 地址时另加 `API_PROTOCOL=http`：部署机器上没有 glab 配置，glab 会忽略 `GITLAB_HOST` 中的协议、一律用 https（附录 C.10）。
 - **GitLab 凭证**：harness 默认使用项目 owner 的 token。项目设置可以另配一个 Developer 角色的 harness token；配置后，agent 在技术上无法合并到默认分支（6.1、附录 B）。
 - **启动命令**：`kiro-cli acp --agent-engine v3 --auth-method cli`，可通过 `agent.command` 覆盖。只支持 v3 engine，v1、v2 不支持客户端终端。
 
@@ -589,11 +591,13 @@ spec 和 plan 阶段：
 
 | 层 | 来源 | 内容 | 注入方式 |
 |---|---|---|---|
-| 组织层 | org-config 仓库 | 调度层规则（label、状态迁移、标记格式）、安全规则、Issue/Task 规范、集成分支、验证与合并规则 | 每次派发前写入 workspace 的 `.kiro/steering/symphony-org.md`，加入 `.git/info/exclude`，不会被提交 |
+| 组织层 | Symphony 随版本发布的调度规则和安全规则 + org-config 仓库的 `AGENTS.md` | 调度层规则（label、状态迁移、标记格式、GitLab 命令）、安全规则；Issue/Task 规范、spec 和 plan 的做法、集成分支、验证与合并规则、提交与同步、架构文档维护 | 每次派发前写入 workspace 的 `.kiro/steering/symphony-org.md`，前两节随 Symphony 发布，"组织规则"一节来自 org-config。组织 skill 写到 `.kiro/skills/symphony-org-<name>/`，模板写到 `.symphony/org/templates/`。都加入 `.git/info/exclude`，不会被提交 |
 | 仓库层 | 目标仓库默认分支上的 `AGENTS.md` | 构建、测试、验证入口、目录约定、项目特有规则 | single_root：仓库自带，kiro 原生加载。multi_repo：kiro 只加载 workspace 根目录的 AGENTS.md，不加载子目录仓库的（附录 C.8），所以仍由 `repo_instructions.rs` 把各可写仓库默认分支上的 AGENTS.md 作为前缀注入 prompt |
-| 兜底层 | Symphony 内置模板 + 项目设置中的构建和验证命令 | 仓库没有 AGENTS.md 时代替仓库层 | Symphony 写入 workspace 的 `AGENTS.md`，加入 `.git/info/exclude`，不会被提交 |
+| 兜底层 | org-config 的 `fallback/AGENTS.md` + 项目设置中的验证命令（WORKFLOW `verify.command`） | 仓库没有 AGENTS.md 时代替仓库层 | 有可写仓库的默认分支上没有 AGENTS.md 时，Symphony 写入 workspace 的 `.kiro/steering/symphony-fallback.md`，列出这些仓库和验证命令；仓库有了 AGENTS.md 后不再写入。用 steering 文件而不是 workspace 的 `AGENTS.md`，项目接入 issue 才能提交仓库自己的 AGENTS.md |
 
-- **调度层规则和安全规则不能被仓库层覆盖**，包括：父 Issue 的状态 label、`symphony/*` label、3.2 的迁移权限、各类 `symphony:*` 标记格式、`Symphony-Test` trailer、只读阶段的约束。
+- **调度层规则和安全规则不能被仓库层覆盖**，包括：父 Issue 的状态 label、`symphony/*` label、3.2 的迁移权限、各类 `symphony:*` 标记格式、`Symphony-Test` trailer、只读阶段的约束。这两部分写在 rust-platform 中（`agent/symphony_rules.md`、`SAFETY_RULES`），和代码中的标记、label 保持一致，org-config 只能在其后追加组织规则。
+- org-config 没有启用或缺少某个文件时，使用随 Symphony 发布的同名默认文件（`deploy/org-config-template`，编译时嵌入）。
+- kiro-cli 2.20.1 在 ACP 模式下不会自动发现 workspace 的 `.kiro/skills/`（附录 C.10），所以规则中写明什么情况下读哪个 skill 文件。
 - 协作规范（Task 粒度、命名、证据格式细节）可以被仓库层覆盖。
 - 旧项目没有 AGENTS.md 时自动使用兜底层，不阻塞派发。接入项目时由"项目接入"issue 起草 AGENTS.md（8.3）。
 - 已有 AGENTS.md 的项目接入前，要检查它和调度层规则是否冲突。例如 jst-adk 现在把 `status/*` 打在父 Issue 上，并要求关闭 issue、修改里程碑前先问用户，接入前需要先修订。
@@ -724,9 +728,14 @@ flowchart TB
 ```
 
 - **首次生成**：创建或接入项目时，Symphony 自动建"项目接入"issue，harness 按 org-config 的 skill 同时起草 `docs/architecture.md` 和 AGENTS.md。最终 MR 触及 `AGENTS.md`，按 6.2 进入 Merge Review 由人确认。合入之前，运行时使用兜底 AGENTS.md。
+  - 创建 GitLab 项目时在后台建这个 issue；本功能上线前已有的项目，由项目 owner 调用 `POST /api/projects/{id}/onboarding-issue` 建（每个项目只建一次）。
+  - issue 带 `symphony/onboarding`、`track:fast`、`Todo`，描述中写明默认分支上是否已有这两个文件。
+  - 审批豁免的依据是 web-platform 的 `symphony_issues` 记录，不是 label（label 用的是与 agent 相同的账户）。
 - **生成方法**（写在 skill 里）：§3 从 README、部署配置和外部依赖推出；§5 从包、模块或服务结构推出；接口从路由、API 定义和消息 topic 推出；§8 从鉴权、数据模型和日志代码推出。**代码里找不到依据的内容标记为"待确认"，不允许猜测**，在 Merge Review 时由人补充。
 - **持续维护**：由 spec 的"架构影响"清单驱动，最终 MR 合并前核对（6.2）。
 - **巡检**：每月自动建一个巡检 issue，harness 对照代码修正架构文档。只改文档的 MR 由合并器检查后合并；触及受保护路径时同样进入 Merge Review。
+  - 只对服务在运行、默认分支上已有 `docs/architecture.md` 的 GitLab 项目建；项目接入 issue 或上一个巡检 issue 还没关闭时跳过。每小时检查一次，每个自然月最多一个。
+  - issue 带 `symphony/arch-audit`、`track:fast`、`Todo`。系统配置 `symphony_issues.enabled` 设为 `false` 可以关闭自动建 issue（项目接入和巡检）。
 
 ### 8.4 与 issue 的边界
 
@@ -781,7 +790,7 @@ flowchart TB
 |---|---|---|
 | docs 分支、draft MR、`merge_docs`、等待 CI、`merge_precheck` | 关卡改为 issue 承载：审批锚点、规范化 hash、快照评论、核对与失效处理（3.4） | `gate_approvers`、`check_gate_approver` |
 | `sdlc/agent.rs`（codex 文档起草会话），以及 `main.rs`、`sdlc/mod.rs`、`store.rs` 的 token 用量、`service.rs`、`handlers/change_docs.rs` 中对它的引用 | `state.rs` 重写：输入从 `change_documents` 改为审批记录；去掉 Merged、PendingMerge；新增 Intent、Merging、Merge Review、Cancelled | `flow_events`、kanban（映射按新 label 更新） |
-| `sdlc/workspace.rs` 的写入路径（只读 checkout 部分 org_config 还在用，保留） | `org_config.rs` 重写：从生成 `CODEX_HOME` 改为生成组织层规则文件的内容，由 rust-platform 写入 workspace | `content.rs` 章节校验与密钥扫描 |
+| `sdlc/workspace.rs` 的写入路径（只读 checkout 部分 org_config 还在用，保留） | `org_config.rs`：同步和逐文件导出保留；启动 rust-platform 时传导出目录 `SYMPHONY_ORG_CONFIG_DIR`，不再传 `CODEX_HOME`（P3 已完成），规则文件由 rust-platform 组装后写入 workspace；`build_home` 随 codex 文档起草会话在 P5 删除 | `content.rs` 章节校验与密钥扫描 |
 | 仓库内模板覆盖、`doc_templates.rs` 写仓库，以及 `router.rs` 中对应的路由 | intent 对话：LLM + 服务端绑定项目的只读工具（4.2）；上下文拉取与缓存 | templates 骨架（改为 issue 模板） |
 | `/changes/{iid}/tree\|read\|write\|upload\|search\|diff\|merge_main\|retry_merge` 路由 | 准入检查生成（4.3） | signals（改为生成 issue 描述，证据脱敏） |
 | `eval.rs`，以及 `tests/org_config_template.rs` 中对它的引用、org-config 模板的 `evals/tasks` | 收件箱、需求详情、退回与取消（3.5、4.1）、提醒（3.6） | |
@@ -828,7 +837,7 @@ flowchart TB
 | 第 0 步 | 跑现有测试基线。部署机器是干净的环境，个人配置检测在部署时按上线条件核对 | 记录基线中原本就失败的测试 |
 | P1 ✅ | `AcpClient` 替换 `CodexClient`；进程模型；运行环境；第 12 章中与 kiro 相关的待验证项 | 用假 ACP server 的单元和集成测试通过；第 11 章中与进程相关的前 5 个场景通过。已完成，见附录 C.8 |
 | P2 ✅ | 稳定性问题 S1 到 S15；派发前核对与运行后校验；失败计数与进展检查；合并器 | 第 11 章其余场景用模拟数据通过。已完成，见附录 C.9 |
-| P3 | org-config 全部内容（组织层规则、阶段 prompt、兜底 AGENTS.md、模板、skill）；AGENTS.md 分层注入；项目接入与每月巡检 issue | 真实 kiro 在测试项目上跑通 spec、plan、开发三个阶段，产出最终 MR 并进入 Merging |
+| P3 ✅ | org-config 全部内容（组织层规则、阶段 prompt、兜底 AGENTS.md、模板、skill）；AGENTS.md 分层注入；项目接入与每月巡检 issue | 真实 kiro 在测试项目上跑通 spec、plan、开发三个阶段，产出最终 MR 并进入 Merging。已完成，见附录 C.10 |
 | P4 | 关卡改为 issue 承载；新建需求、收件箱、需求详情、退回与取消；告警信号生成需求 | 从提需求到需求合并，全程不需要打开 GitLab 页面 |
 | P5 | 删除第 9 章列出的旧代码；数据库迁移 | 仓库中不再引用 codex、`docs/changes`、validation gate |
 
@@ -871,7 +880,7 @@ P1 中实测的结论见附录 C.8：
 
 | 事项 | 结论 |
 |---|---|
-| v3 engine 的工具授权规则 | 执行命令、写文件、启动 subagent 都没有收到权限请求。Symphony 收到时选 `allow_once`。配置方式未确认，不影响第一期 |
+| v3 engine 的工具授权规则 | P1 的短任务中，执行命令、写文件、启动 subagent 都没有收到权限请求。P3 的开发阶段运行中收到了 19 次（启动 `verification-agent` subagent、部分终端命令和写文件），Symphony 都回复 `allow_once`，运行不受影响（附录 C.10）。什么时候会请求、能否配置，仍未确认，不影响第一期 |
 | subagent 执行的命令是否走客户端终端 | 是，并且使用主 session 的 sessionId |
 | 登录状态丢失时的错误 | 未登录时 kiro-cli 以退出码 1 退出，stderr 为 `You are not logged in, please log in with kiro-cli login`。**仍待验证**：运行中途 token 过期时 `session/prompt` 返回什么 |
 | `_kiro/auth/getAccessToken` | `--auth-method cli` 下从未调用，客户端不实现，收到时回复 -32601 |
@@ -935,6 +944,12 @@ P1 中实测的结论见附录 C.8：
 | 46 | workspace 准备失败和 kiro 的 `TRANSIENT` 错误不计失败；成功的运行不清零失败计数 | 5.6 |
 | 47 | 合并器在 orchestrator 事件循环内执行，不占槽位；Merge Review 的确认按 MR head sha 记录 | 6.2 |
 | 48 | 新流程只对 GitLab 启用；GitHub、Gitea、Linear 保持原有调度逻辑，不支持新流程 | 1.4 |
+| 49 | 调度规则和安全规则写在 rust-platform 中、随版本发布，与代码中的标记和 label 保持一致；org-config 的 `AGENTS.md` 只能在其后追加组织规则；org-config 缺少的文件用随版本发布的默认文件 | 7.1 |
+| 50 | 兜底规则写成 steering 文件 `.kiro/steering/symphony-fallback.md`，不写 workspace 的 `AGENTS.md`，否则 `.git/info/exclude` 会让项目接入 issue 无法提交仓库自己的 AGENTS.md | 7.1 |
+| 51 | kiro 在 ACP 模式下不发现 workspace 的 skill；组织 skill 仍写入 `.kiro/skills/symphony-org-<name>/`，由规则按路径指明何时读 | 7.1、附录 C.10 |
+| 52 | 阶段 prompt 放在 WORKFLOW 正文中，用 `<!-- symphony:prompt stage=... -->` 分段；GitLab 模板提供三段，GitHub、Gitea 模板保持原样 | 3.3 |
+| 53 | Symphony 自己建的 issue（项目接入、每月巡检）记在 web-platform 的 `symphony_issues` 表中，以记录而不是 label 作为豁免 G1 到 G3 的依据；已有项目的接入 issue 由 owner 手动触发，不在上线时批量创建 | 8.3、附录 D.2 |
+| 54 | 合并器第 6 项对合并提交只看它相对每个父提交都有的改动：干净的合并不算修改测试，解决冲突时改了测试仍然算 | 6.2、附录 C.10 |
 
 ## 附录 B：已知并接受的风险
 
@@ -1099,17 +1114,96 @@ GitLab 和 web-platform 接口的请求形状用 wiremock 测试（`tests/flow_g
 
 **尚未覆盖**：
 - 审批记录接口由 P4 在 web-platform 中实现，P2 只有契约测试。在那之前，真实运行需要 `gate.enforce: false`。
-- 真实 GitLab 上的合并器、GraphQL 子 Task 查询、分支保护查询只经过 wiremock 测试，P3 在测试项目上验证。
+- 真实 GitLab 上的合并器、GraphQL 子 Task 查询、分支保护查询只经过 wiremock 测试。P3 已在真实 GitLab 上验证（附录 C.10）。
 - harness token 的角色检查（6.1）随 P4 的项目设置实现。
+
+### C.10 P3 实测与测试结果
+
+2026-12-03，kiro-cli 2.20.1，内部 GitLab CE 19.5.3。
+
+**`GitlabFlowApi` 和合并器对接真实 GitLab**（`rust-platform/tests/real_gitlab_flow_api.rs`，7 个 `#[ignore]` 测试，全部通过）：
+- 只读部分：
+  - 用 jst-adk 的数据：#114 已关闭，子 Task 为 #115 到 #119；`main` 的推送权限是 Maintainer；已合并的 MR !40 到 !42 依次落后 main 11、4、2 个提交；MR 的提交按时间升序；单个提交和整个 MR 的改动文件都能取到。
+  - 用 symphony_e2e_test_repo 的 MR !4 核对：落后提交数与 GitLab 的 `diverged_commits_count` 一致。
+- 写路径和合并器（在 symphony_e2e_test_repo 上，需要设置 `SYMPHONY_FLOW_WRITE_PROJECT`）依次出现以下结果：
+  1. 建 issue、改阶段 label、记录 label 事件的操作人、评论、推送 Task 分支、开 `Closes` MR；
+  2. 没有验证证据时第 4 项退回；
+  3. pipeline pending 时等待；
+  4. pipeline 被取消时第 5 项退回；
+  5. 追加提交后旧证据失效，第 4 项退回；
+  6. pipeline 为 skipped 时通过；
+  7. 用旧 head 合并，GitLab 返回 409；
+  8. 用当前 head 合并成功。
+- 项目使用 merge commit 合并，所以合并后的 MR head 落后 main 1 个提交（就是那个合并提交）。
+
+**组织规则对真实 kiro 生效**（`real_kiro_acp.rs` 的 `real_kiro_follows_the_organization_rules`）：
+- kiro 能按规则回答出 spec 完成后的 label（`doc:spec-review`）和 Task 清单的首行标记。
+- 被问到项目接入时，它回答出要读的 skill 文件路径。
+- 同一轮实测中，kiro 回答"没有可用的 skill"：ACP 模式下它不发现 workspace 的 `.kiro/skills/`（决策 51）。
+
+**端到端运行**：在 symphony_e2e_test_repo 上用 web-platform 的 GitLab 模板生成 WORKFLOW，设置 `gate.enforce: false` 和 `verify.command: "python3 -m unittest discover -s tests"`，直接启动 rust-platform。仓库没有 AGENTS.md，所以每次运行都写入了兜底规则。需求 #50 是"新增晚安曲，并让测试覆盖所有歌曲"，两次审批由我手动改 label 代替。
+
+| 阶段 | 用时 | credit | 结果 |
+|---|---|---|---|
+| spec | 61 秒 | 1.14 | spec 评论（"架构影响"列出 `tests/test_music_text.py`、`lullaby.txt`，并回答了 intent 的待确认问题）和 workpad；label 改为 `doc:spec-review` |
+| plan | 65 秒 | 1.52 | 用 GraphQL 建了子 Task #51、#52（`status/todo`，描述含验收标准）；Task 清单评论含执行顺序和 mermaid 依赖图；label 改为 `doc:plan-review` |
+| 开发 | 4 分 42 秒 | 5.76 | 见下文 |
+
+开发阶段的运行：
+- Symphony 把 `Todo` 改为 `In Progress` 后派发。
+- agent 从 main 建集成分支 `integration/50-lullaby-all-songs`，并在 workpad 中登记。
+- agent 启动了 5 个 subagent：测试 subagent 和开发 subagent 各 1 个（`general-task-execution`），`verification-agent` 3 个。每个 subagent 都加载了 `symphony-org.md` 和 `symphony-fallback.md`。
+- 测试提交带 `Symphony-Test: 51` trailer。
+- 两个 Task MR（!10、!11）都用 `--sha` 合入集成分支；Task 上贴了验证证据（包括负向验证）后被关闭。
+- 最终 MR !12 的描述中有 `<!-- symphony:verify sha=9dcf32c… result=pass -->` 和 `Closes #50`，label 改为 `Merging`。
+- 之后合并器每次轮询都报告"pipeline pending"：项目唯一的 runner 已经 stale，pipeline 不会开始。其余各项已单独核实通过，第 6 项是在下面的修复之后：
+  - 第 2 项：MR open、非 draft、没有冲突（`mergeable`）。
+  - 第 3 项：不落后 main。
+  - 第 4 项：验证证据针对当前 head。
+  - 第 7 项：子 Task 已全部关闭。
+  - 第 8 项：架构影响中的路径都在 MR 改动中。
+  - 第 9 项：没有触及受保护路径。
+  - 第 7 到 9 项的测试是 `real_e2e_requirement_passes_the_remaining_merge_checks`。
+- 停止 Symphony 后，#50 停在 Merging，MR !12 保持 open。
+
+实测发现并已修复的问题：
+- **合并提交被当成修改了测试**：GitLab 对合并提交的 diff 以第一个父提交为基准，会列出被合并分支带来的测试文件。合并器第 6 项因此会误退回。现在对合并提交只取它相对每个父提交都有改动的文件（决策 54）。测试：`merge_commits_do_not_count_as_changing_the_tests`、`a_merge_that_edits_the_tests_still_counts`，以及针对 MR !12 的 `real_task_merges_into_the_integration_branch_are_not_test_edits`。
+- **workpad 中出现乱码**：内容是"已建集成分支 ��#51"。原因是客户端终端用 macOS 自带的 `/bin/bash` 3.2，它会把紧跟在 `$VAR` 后面的中文字符弄坏，与 `LANG` 无关。现在 Symphony 调度规则要求写成 `${VAR}`，多行中文内容通过文件传入。
+- **glab 在干净的 HOME 下用 https 访问 http 地址**：harness 环境中补 `API_PROTOCOL=http`（5.1）。
+- **spec 模板中的示例被当成架构影响的路径**：示例写在 HTML 注释中，agent 留着注释时，合并器第 8 项会要求示例中的文件。现在先去掉 HTML 注释再解析，并且不再把"无论"之类的词当成"无"。
+
+其他观察：
+- 每次运行结束时，kiro 在关闭 stdin 后 5 秒内都没有退出，最后由 Symphony 结束其进程组（5.4 第 3 步），运行结果不受影响。
+- 开发机账户下的 6 个个人 steering 被加载，运行记录和日志报告了"outside workspace"。部署机器按 5.1 是干净的环境。
+- 权限请求见第 12 章。
+
+**全量测试**：`cargo test --workspace --no-fail-fast`，81 个测试目标，1500 个通过，1 个失败，69 个忽略。失败的仍是基线中的 `partial_clone_checkout_authenticates_lazy_blob_fetch`。
+
+与 P2 相比，新增 24 个通过：
+- lib 单元测试 279 → 288；
+- `flow_scenarios_test` 36 → 39；
+- `self_verification_runner` 6 → 7；
+- `org_config_template` 3 → 4；
+- 新测试目标 `gitlab_workflow_template` 5 个、`api_symphony_issues` 5 个。
+
+新增 8 个忽略：`real_gitlab_flow_api` 7 个，`real_kiro_acp` 1 个，本机手动运行均通过。
+
+`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings` 通过。P3 没有改动 web-frontend。web-platform 的 `api_symphony_issues` 测试是先实现后写的。
+
+**尚未覆盖**：
+- 合并器在真实 GitLab 上合并最终 MR：写路径测试已覆盖按 sha 合并，但端到端需求 #50 因 runner 不可用停在 pipeline 等待。
+- 项目接入和每月巡检 issue 只在假 GitLab 上测试，没有用真实 kiro 跑一次项目接入（上线条件之一，留到 P4 收尾时做）。
+- 审批记录接口（附录 D.2）仍待 P4。
 
 ## 附录 D：标记、接口与配置约定
 
-P2 实现后固定下来的约定。P3 的组织层规则和阶段 prompt、P4 的 web-platform 都按这里实现。
+P2 实现后固定下来的约定，P3 补充了 workpad、阶段 prompt 和 Symphony 自建 issue 的部分。P4 的 web-platform 按这里实现。
 
 ### D.1 GitLab 上的标记
 
 | 标记 | 写入者 | 位置 | 含义 |
 |---|---|---|---|
+| `<!-- symphony:workpad -->` | harness | 评论第一行 | 每个父 Issue 一条，原地编辑；进度、结论、未完成的事 |
 | `<!-- symphony:spec -->` | harness（spec 阶段） | 评论 | spec 正文；G2 锚点取最早一条 |
 | `<!-- symphony:tasks -->` | harness（plan 阶段） | 评论 | Task 清单；G3 锚点取最早一条 |
 | `<!-- symphony:integration branch=<分支> -->` | harness（开发阶段） | workpad 评论 | 登记集成分支；取最后一次登记 |
@@ -1123,8 +1217,11 @@ P2 实现后固定下来的约定。P3 的组织层规则和阶段 prompt、P4 �
 | `<!-- symphony:merge-check item=<n> -->` | Symphony | 评论 | 合并器第 n 项检查没有通过（9 为进入 Merge Review，10 为合并请求失败） |
 | `<!-- symphony:merged -->` | Symphony | 评论 | 已合并的最终 MR 列表 |
 | `<!-- symphony:discarded -->` | Symphony | 评论 | 只读阶段被丢弃的本地改动 |
+| `<!-- symphony:onboarding -->` | Symphony（web-platform） | issue 描述 | 项目接入 issue（`symphony/onboarding`） |
+| `<!-- symphony:arch-audit period=<YYYY-MM> -->` | Symphony（web-platform） | issue 描述 | 每月巡检 issue（`symphony/arch-audit`） |
+| `<!-- symphony:prompt stage=<spec\|plan\|dev> -->` | 项目 WORKFLOW | WORKFLOW 正文 | 阶段 prompt 的分段（3.3） |
 
-Symphony 自己的评论不计入进展指纹（5.6）。
+Symphony 自己的评论不计入进展指纹（5.6）。子 Task 的状态 label 为 `status/todo`、`status/doing`、`status/review`，由 agent 管理。
 
 ### D.2 web-platform 内部接口（P4 实现）
 
@@ -1145,6 +1242,7 @@ rust-platform 读取 `SYMPHONY_WEB_URL`、`SYMPHONY_INTERNAL_TOKEN` 两个环境
 ```
 
 - `gates` 只列仍然有效的审批；`exempt` 是按 track 豁免的关卡；`approvers` 缺省或为空表示项目成员都能审批。
+- Symphony 自己建的 issue（`symphony_issues` 表中有记录，`sdlc::symphony_issues::opened_by_symphony`）返回 `track: "fast"`、`exempt: ["G1", "G2", "G3"]`。
 - 没有任何记录时返回 404，rust-platform 按 `track: full`、无审批处理。
 - 其他状态码或连接失败：不派发，`/api/v1/state` 的 `alerts` 中出现 `approvals_unavailable`。
 
@@ -1167,9 +1265,28 @@ rust-platform 读取 `SYMPHONY_WEB_URL`、`SYMPHONY_INTERNAL_TOKEN` 两个环境
 | `gate.enforce` | `true` | `false` 仅用于开发环境，所有关卡视为豁免 |
 | `gate.fast_labels` | 空 | fast track 白名单 label（3.1） |
 | `gate.protected_paths` | 空 | 在默认受保护路径之外追加（6.2） |
+| `verify.command` | 空 | 项目的标准验证入口，写入兜底规则（7.1）；P4 由项目设置渲染 |
 
-GitLab 项目的 `tracker.active_states` 不再生效，派发状态固定为 `doc:spec`、`doc:plan`、`Todo`、`In Progress`、`Merging`。
+GitLab 项目的 `tracker.active_states` 不再生效，派发状态固定为 `doc:spec`、`doc:plan`、`Todo`、`In Progress`、`Merging`。正文的阶段分段见 3.3。
+
+其他配置：
+
+| 位置 | 键 | 默认值 | 说明 |
+|---|---|---|---|
+| rust-platform 环境变量 | `SYMPHONY_ORG_CONFIG_DIR` | 未设置 | 组织规则版本的导出目录（`<workspace_root>/org-config/<sha>`），由 web-platform 设置；未设置时用随版本发布的默认规则 |
+| web-platform 系统配置 | `symphony_issues.enabled` | `true` | `false` 时不自动建项目接入和每月巡检 issue；手动接入接口不受影响 |
+| web-platform 接口 | `POST /api/projects/{id}/onboarding-issue` | — | 项目 owner 为 GitLab 项目建接入 issue；已经建过时返回 409 |
 
 ### D.5 rust-platform 本地文件
 
-均在 `<workspace_root>/.symphony/` 下：`state/<issue>.json`（失败计数、进展指纹），`runs/<issue>/`（运行记录），`locks/`（issue lock），以及每个 workspace 内的 `.symphony/run.json`（进程组登记）。
+均在 `<workspace_root>/.symphony/` 下：`state/<issue>.json`（失败计数、每个阶段组的运行次数、进展指纹），`runs/<issue>/`（运行记录），`locks/`（issue lock）。
+
+每个 workspace 内，每次运行前写入（single_root 都在 `.git/info/exclude` 中）：
+
+| 路径 | 内容 |
+|---|---|
+| `.symphony/run.json` | 进程组登记 |
+| `.kiro/steering/symphony-org.md` | Symphony 调度规则、安全规则、组织规则 |
+| `.kiro/steering/symphony-fallback.md` | 兜底规则，只在有可写仓库缺少 AGENTS.md 时存在 |
+| `.kiro/skills/symphony-org-<name>/` | 组织 skill，每次运行先删除旧的 |
+| `.symphony/org/templates/` | spec、架构文档、ADR 等模板 |
