@@ -22,7 +22,7 @@ use super::scheduler::{is_active_state, is_terminal_state};
 use super::Orchestrator;
 use crate::agent::runner::{AgentIssue, RunOutcome, RunReport};
 use crate::flow::approvals::{self, ApprovalSource, InvalidGate};
-use crate::flow::{FlowApi, FlowIssue, IssueStateStore};
+use crate::flow::{fingerprint, FlowApi, FlowIssue, IssueStateStore, LabelAction};
 use crate::models::{normalize_state, CancelReason, CodexEventUpdate, Issue, RetryKind};
 use crate::stage::{Stage, StageGroup, LABEL_BLOCKED, LABEL_FAILED};
 
@@ -214,8 +214,14 @@ impl Orchestrator {
             }
         }
 
+        let mut fresh = fresh;
         if fresh.has_label(LABEL_BLOCKED) {
-            return Admission::Skip("symphony/blocked".into());
+            if !self.try_unblock(&flow, &fresh).await {
+                return Admission::Skip("symphony/blocked".into());
+            }
+            fresh
+                .labels
+                .retain(|l| !l.eq_ignore_ascii_case(LABEL_BLOCKED));
         }
 
         if stage == Stage::Merging {
@@ -245,7 +251,77 @@ impl Orchestrator {
         }
         admitted.state = normalize_state(run_stage.label());
         admitted.labels = fresh.labels.iter().map(|l| l.to_lowercase()).collect();
+        // Progress fingerprint before the run (design §5.6).
+        let before = fingerprint::compute(flow.api.as_ref(), iid, &flow.repos)
+            .await
+            .map_err(|e| tracing::warn!(iid, error = %e, "progress fingerprint unavailable"))
+            .ok();
+        flow.store.update(&issue.id, |r| r.fingerprint = before);
         Admission::Run(Box::new(admitted), Some(run_stage))
+    }
+
+    /// Answering a blocked question in GitLab (design §3.1): a note by
+    /// someone other than the token's account after `symphony/blocked` was
+    /// added lifts the label. Approval mismatches wait for the inbox.
+    async fn try_unblock(&mut self, flow: &FlowContext, issue: &FlowIssue) -> bool {
+        let iid = issue.iid;
+        let Some(user) = self.token_user(flow).await else {
+            return false;
+        };
+        let (events, notes) = match (flow.api.label_events(iid).await, flow.api.notes(iid).await) {
+            (Ok(e), Ok(n)) => (e, n),
+            _ => return false,
+        };
+        let Some(blocked_at) = events
+            .iter()
+            .rev()
+            .find(|e| e.action == LabelAction::Add && e.label.eq_ignore_ascii_case(LABEL_BLOCKED))
+            .map(|e| e.created_at)
+        else {
+            return false;
+        };
+        let window = blocked_at - chrono::Duration::seconds(60);
+        if notes
+            .iter()
+            .any(|n| n.created_at >= window && n.body.contains(approvals::APPROVAL_BLOCKED_MARKER))
+        {
+            return false;
+        }
+        let Some(answer) = notes
+            .iter()
+            .find(|n| !n.system && n.created_at > blocked_at && n.author != user)
+        else {
+            return false;
+        };
+        tracing::info!(iid, by = %answer.author, "blocked question answered in GitLab; removing symphony/blocked");
+        flow.api.remove_labels(iid, &[LABEL_BLOCKED]).await.is_ok()
+    }
+
+    /// Update the no-progress streak after a finished run; `Some(reason)`
+    /// when it reached the limit and counts as a failure.
+    async fn check_progress(&mut self, flow: &FlowContext, issue_id: &str) -> Option<String> {
+        let iid = iid_of(issue_id)?;
+        let before = flow.store.load(issue_id).fingerprint?;
+        let after = match fingerprint::compute(flow.api.as_ref(), iid, &flow.repos).await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(issue_id, error = %e, "progress check skipped");
+                return None;
+            }
+        };
+        let limit = flow.settings.max_no_progress_runs.max(1);
+        let rec = flow.store.update(issue_id, |r| {
+            if before == after {
+                r.no_progress_streak += 1;
+            } else {
+                r.no_progress_streak = 0;
+            }
+        });
+        if rec.no_progress_streak < limit {
+            return None;
+        }
+        flow.store.update(issue_id, |r| r.no_progress_streak = 0);
+        Some(format!("no progress in {limit} consecutive runs"))
     }
 
     /// Gate check of one admission. `Err` carries the admission to return.
@@ -622,6 +698,14 @@ impl Orchestrator {
             }
         }
         let mut transient = None;
+        if report.outcome == RunOutcome::Finished
+            && entry.cancel_reason.is_none()
+            && failures.is_empty()
+        {
+            if let Some(reason) = self.check_progress(&flow, issue_id).await {
+                failures.push(reason);
+            }
+        }
         match &report.outcome {
             RunOutcome::Cancelled if entry.cancel_reason == Some(CancelReason::Stall) => {
                 failures.push(format!(

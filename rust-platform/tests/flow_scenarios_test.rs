@@ -1004,3 +1004,115 @@ async fn unreadable_approvals_hold_dispatch() {
         .iter()
         .any(|a| a.kind == "approvals_unavailable"));
 }
+
+// ---------------------------------------------------------------------------
+// Progress and blocked questions (design §3.1, §5.6, scenario 9)
+// ---------------------------------------------------------------------------
+
+fn quick_continuations() -> FlowSettings {
+    let mut s = settings();
+    s.continuation_delays_ms = [20, 20, 20];
+    s
+}
+
+/// Scenario 9: three runs in a row change nothing.
+#[tokio::test]
+async fn three_runs_without_progress_count_one_failure() {
+    let api = Arc::new(MemoryFlowApi::default());
+    api.add_issue(90, "d", &["In Progress"]);
+    let h = start(api.clone(), quick_continuations(), 5);
+    for _ in 0..3 {
+        h.script.push(90, Step::ends(RunOutcome::Finished));
+    }
+    h.until("fourth run", |h| h.script.launches_of(90) == 4)
+        .await;
+    let rec = h.store.load("90");
+    assert_eq!(rec.failures(stage::StageGroup::Dev), 1);
+    assert!(rec
+        .last_reason(stage::StageGroup::Dev)
+        .unwrap()
+        .contains("no progress"));
+    assert_eq!(rec.no_progress_streak, 0);
+}
+
+#[tokio::test]
+async fn a_run_that_pushes_or_comments_is_progress() {
+    let api = Arc::new(MemoryFlowApi::default());
+    api.add_repo(
+        "acme/app",
+        MemoryRepo {
+            default_branch: "main".into(),
+            protected: Some(ProtectedBranch {
+                push_access_levels: vec![40],
+            }),
+            ..MemoryRepo::default()
+        },
+    );
+    api.add_issue(91, "d", &["In Progress"]);
+    api.post_note(
+        91,
+        "## Codex Workpad\n<!-- symphony:integration branch=integration/91-export -->",
+    );
+    let h = start_opts(
+        api.clone(),
+        Opts {
+            settings: quick_continuations(),
+            repos: vec!["acme/app".into()],
+            ..Opts::default()
+        },
+    );
+    h.script.push(91, Step::ends(RunOutcome::Finished));
+    h.script.push(
+        91,
+        Step::ends(RunOutcome::Finished).after(|api| {
+            api.lock()
+                .repos
+                .get_mut("acme/app")
+                .unwrap()
+                .branches
+                .insert("integration/91-export".into(), "c1".into());
+        }),
+    );
+    h.script.push(
+        91,
+        Step::ends(RunOutcome::Finished).after(|api| api.post_note(91, "Task 1 merged")),
+    );
+    h.script.push(91, Step::ends(RunOutcome::Finished));
+    h.until("fifth run", |h| h.script.launches_of(91) == 5)
+        .await;
+    let rec = h.store.load("91");
+    assert_eq!(rec.failures(stage::StageGroup::Dev), 0);
+    assert_eq!(
+        rec.no_progress_streak, 1,
+        "only the last run changed nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_comment_by_a_person_answers_a_blocked_question() {
+    let api = Arc::new(MemoryFlowApi::default());
+    api.add_issue(92, "d", &["doc:plan"]);
+    api.add_issue(93, "d", &["doc:plan"]);
+    api.add_issue(94, "d", &["In Progress"]);
+    for iid in [92, 93] {
+        // The agent asked and blocked the issue.
+        api.post_note(iid, "需要确认：导出是否包含已删除的数据？");
+        api.edit_labels(iid, &[LABEL_BLOCKED], &[]);
+    }
+    api.act_as("alice", |api| api.post_note(92, "不包含"));
+    api.post_note(93, "another note by the token's account");
+    // Approval mismatch: answered only in the inbox.
+    api.edit_labels(94, &[LABEL_BLOCKED], &[]);
+    api.post_note(94, "<!-- symphony:approval-blocked gates=G1 -->\n...");
+    api.act_as("alice", |api| api.post_note(94, "这样改可以吗"));
+    let h = start(api.clone(), settings(), 5);
+    h.until("92 unblocked and dispatched", |h| {
+        h.script.launches_of(92) == 1
+    })
+    .await;
+    h.idle().await;
+    assert!(!has(&api.labels(92), LABEL_BLOCKED));
+    assert!(has(&api.labels(93), LABEL_BLOCKED));
+    assert!(has(&api.labels(94), LABEL_BLOCKED));
+    assert_eq!(h.script.launches_of(93) + h.script.launches_of(94), 0);
+}
