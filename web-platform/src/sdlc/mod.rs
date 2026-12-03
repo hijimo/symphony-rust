@@ -13,6 +13,7 @@ pub mod platform;
 pub mod service;
 pub mod state;
 pub mod store;
+pub mod symphony_issues;
 pub mod templates;
 pub mod workspace;
 

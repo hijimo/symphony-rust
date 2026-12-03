@@ -161,6 +161,10 @@ pub fn create_router_with_static_dir(state: AppState, static_dir: Option<PathBuf
         // Project CRUD
         .route("/api/projects", get(projects::list_projects))
         .route("/api/projects", post(projects::create_project))
+        .route(
+            "/api/projects/{id}/onboarding-issue",
+            post(projects::open_onboarding_issue),
+        )
         .route("/api/projects/{id}", get(projects::get_project))
         .route("/api/projects/{id}", put(projects::update_project))
         .route("/api/projects/{id}", delete(projects::delete_project))

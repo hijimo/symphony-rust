@@ -297,6 +297,8 @@ async fn main() {
     tokio::spawn(web_platform::services::orphan_mr_scanner::run(
         state.clone(),
     ));
+    // Monthly architecture audit issues (design §8.3).
+    tokio::spawn(web_platform::sdlc::symphony_issues::run(state.clone()));
 
     let app = create_router_with_static_dir(state, static_dir)
         .layer(cors)
