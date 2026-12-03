@@ -236,6 +236,31 @@ async fn real_task_merges_into_the_integration_branch_are_not_test_edits() {
     assert!(tampered_test_files(&exact).is_empty());
 }
 
+/// Items 7–9 for the same end-to-end requirement (#50): child Tasks closed,
+/// every path of the spec's architecture impact list in the final MR, no
+/// protected path touched.
+#[tokio::test]
+#[ignore = "needs GITLAB_TOKEN and the internal GitLab"]
+async fn real_e2e_requirement_passes_the_remaining_merge_checks() {
+    use symphony_platform::flow::merger::{architecture_paths, path_matches};
+    let api = api(E2E);
+    let tasks = api.child_tasks(50).await.unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().all(|t| t.closed), "{tasks:?}");
+    let notes = api.notes(50).await.unwrap();
+    let spec = notes
+        .iter()
+        .find(|n| n.body.starts_with("<!-- symphony:spec -->"))
+        .unwrap();
+    let listed = architecture_paths(&spec.body).unwrap();
+    assert_eq!(listed, vec!["tests/test_music_text.py", "lullaby.txt"]);
+    let changed = api.merge_request_files(E2E, 12).await.unwrap();
+    assert!(listed.iter().all(|p| changed.contains(p)), "{changed:?}");
+    assert!(!changed
+        .iter()
+        .any(|c| DEFAULT_PROTECTED_PATHS.iter().any(|p| path_matches(p, c))));
+}
+
 fn write_project() -> String {
     dotenvy::dotenv().ok();
     std::env::var("SYMPHONY_FLOW_WRITE_PROJECT")

@@ -370,6 +370,8 @@ mod tests {
         assert!(text.contains("Symphony 自带的默认组织规则"));
         assert!(text.contains("## 开发阶段：集成分支"));
         assert!(!text.contains("{{"), "unreplaced placeholder");
+        // macOS /bin/bash 3.2 corrupts a multibyte character after `$VAR`.
+        assert!(text.contains("`${VAR}`"));
         // The organization file's own title is not repeated.
         assert_eq!(text.matches("# 组织规则").count(), 1);
     }

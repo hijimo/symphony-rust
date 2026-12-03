@@ -8,6 +8,7 @@ Symphony 每次运行前写入本文件。"Symphony 调度规则"和"安全规�
 - 本次阶段：{{stage}}。
 - GitLab 地址和凭证已经在环境变量中。不要运行 `glab auth login`，不要修改 git remote。
 - 本次运行的 id 在环境变量 `SYMPHONY_RUN_ID` 中。每个提交的 trailer 和每条评论的末尾都写一行 `Symphony-Run: <这个值>`。
+- 终端命令由 macOS 自带的 bash 3.2 执行。它会把紧跟在 `$VAR` 后面的中文字符弄坏，所以在命令里引用变量时一律写成 `${VAR}`（例如 `"分支 ${B}。"`）；多行中文内容先写进文件，再用 `-F body=@文件`、`git commit -F 文件` 传入。
 - 每次运行只有一个 prompt。下一次运行是新会话，只能从 issue 评论（尤其是 workpad 评论）恢复进度，所以要把进度、结论和未完成的事写进 workpad。
 
 ## 状态 label
