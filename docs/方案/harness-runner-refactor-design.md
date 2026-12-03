@@ -1,6 +1,6 @@
 # Symphony 重构方案：需求入口 + 调度监测，开发交给 Harness
 
-> 状态：已确认。P0 实测已完成，下一步进入 P1。
+> 状态：已确认。P0、P1 已完成（P1 实测见附录 C.8），下一步进入 P2。
 > 决策见附录 A，已知并接受的风险见附录 B，实测记录见附录 C。
 
 ## 目录
@@ -384,7 +384,7 @@ spec 模板由 org-config 提供，必须包含"架构影响"一节（7.4、8.4�
 - **个人配置检测**：每次运行时，Symphony 根据 v3 的上下文加载清单（5.2）检查是否加载了组织层和仓库层以外的文件，例如 `~/.kiro/steering/*`、`~/.kiro/skills/*`。发现时写入运行记录，并在收件箱告警，不阻止运行。
 - **组织层规则**：不写入 `~/.kiro/steering/`，避免覆盖账户下的其他内容。每次派发前，Symphony 把 org-config 的组织层规则写入 workspace 的 `.kiro/steering/symphony-org.md`，并加入 `.git/info/exclude`，不会被提交（7.1）。
 - **MCP**：项目需要的 MCP server 在项目设置中配置，Symphony 在 `session/new` 的 `mcpServers` 参数中传入。
-- **环境变量白名单**：kiro-cli 和它请求执行的终端命令都只拿到白名单内的变量，包括 `HOME`、`PATH`、`LANG`、`TMPDIR`、GitLab 凭证、`SYMPHONY_RUN_ID` 等。继承 `KIRO_*` 等变量会改变 kiro 的认证路径，导致"未登录"错误（附录 C）。
+- **环境变量**：web-platform 启动 rust-platform 时已经按白名单传入环境变量（`HOME`、`PATH`、`LANG`、`TMPDIR`、GitLab 凭证等）。rust-platform 在此基础上去掉 `KIRO_*`、`CODEX_*`、`Q_*`、`RUST_LOG`、`SYMPHONY_ORG_CONFIG_SHA`，再加入本次运行的 `SYMPHONY_RUN_ID` 等变量，kiro-cli 和它请求执行的终端命令只拿到这份环境。继承 `KIRO_*` 等变量会改变 kiro 的认证路径，导致"未登录"错误（附录 C）。
 - **GitLab 凭证**：harness 默认使用项目 owner 的 token。项目设置可以另配一个 Developer 角色的 harness token；配置后，agent 在技术上无法合并到默认分支（6.1、附录 B）。
 - **启动命令**：`kiro-cli acp --agent-engine v3 --auth-method cli`，可通过 `agent.command` 覆盖。只支持 v3 engine，v1、v2 不支持客户端终端。
 
@@ -397,8 +397,8 @@ spec 模板由 org-config 提供，必须包含"架构影响"一节（7.4、8.4�
 | 握手 | `initialize`，声明 `clientCapabilities.terminal: true` |
 | 建会话 | `session/new`，传入 `cwd` 和项目 MCP |
 | 执行 | `session/prompt`，响应中的 `stopReason` 表示本轮结束（处理见 5.6） |
-| 活动信号 | 只有以下算作活动：`session/update` 中的 `agent_message_chunk`、`agent_thought_chunk`、`tool_call`、`tool_call_update`、`plan`；终端命令的创建、输出、退出。`_kiro/mcp/status`、`_kiro/tools/didChange`、`display_error` 等通知不算（附录 C） |
-| subagent | subagent 的事件带自己的 sessionId，在同一连接上推送，同样计入活动。本轮是否结束只看主 session 的 prompt 响应 |
+| 活动信号 | 只有以下算作活动：`session/update` 中的 `agent_message_chunk`、`agent_thought_chunk`、`tool_call`、`tool_call_update`、`plan`、`turn_completion`；终端命令的创建和退出；有终端命令在运行时，`AcpClient` 每 30 秒发出的心跳。`_kiro/*` 通知、`display_error` 等不算（附录 C） |
+| subagent | v3 下 subagent 的事件和终端请求都使用主 session 的 sessionId，在同一连接上推送，同样计入活动（附录 C.8）。本轮是否结束只看 `session/prompt` 的响应 |
 | 命令执行 | 实现 `_kiro/terminal/shell_type`（回复 `{"shellType":"bash"}`）和全部 `terminal/*` 方法。进程模型见 5.4 |
 | 权限请求 | 收到 `session/request_permission` 时选择 `allow_once`，不选 `allow_always` |
 | 用量 | 从 `session_info_update` 中 `kind: turn_completion` 的 `promptTurnSummaries`（单位 credit）读取每轮用量，累加到新字段 `credit_used`；同时记录上下文占用百分比和 turn 耗时。kiro 不上报 token |
@@ -411,7 +411,7 @@ spec 模板由 org-config 提供，必须包含"架构影响"一节（7.4、8.4�
 | `agent.command` | `kiro-cli acp --agent-engine v3 --auth-method cli` | — |
 | `agent.stall_timeout_ms` | 300000（5 分钟） | 无活动多久判定卡死 |
 | `agent.max_tool_runtime_ms` | 14400000（4 小时） | 单条终端命令的运行上限，项目可调 |
-| `agent.max_pending_tool_ms` | 1800000（30 分钟） | 没有对应终端进程的 tool call（MCP、web 等）一直未结束的上限 |
+| `agent.handshake_timeout_ms` | 120000（2 分钟） | `initialize` 加 `session/new` 的时限，超时按启动失败处理 |
 | `agent.max_consecutive_failures` | 3 | 同一阶段组连续失败几次后加 `symphony/failed` |
 | `agent.max_no_progress_runs` | 3 | 连续几次运行没有进展计一次失败 |
 
@@ -445,20 +445,21 @@ flowchart TB
 - kiro 请求的每条终端命令由 rust-platform 启动，**各自一个进程组**，stdin 接 `/dev/null`。
 - 本次运行的所有进程组 ID 及其启动时间写入 workspace 下的 `.symphony/run.json`，该文件加入 `.git/info/exclude`。
 
-**卡死判定**，满足任一条即判定为卡死：
-1. 超过 `stall_timeout_ms` 没有活动，并且没有正在运行的终端命令；
-2. 有 tool call 已开始但没有对应终端进程，超过 `max_pending_tool_ms` 仍未结束。
+**卡死判定**：超过 `stall_timeout_ms` 没有活动，即判定为卡死。
+
+- 终端命令运行期间 kiro 不发任何事件（附录 C.1），所以有终端命令在运行时，`AcpClient` 每 30 秒发一次心跳，计入活动。效果等同于"没有终端命令在运行时才计时"，orchestrator 的计时逻辑不需要区分。
+- 不对"没有终端进程的 tool call"单独设上限。subagent 的 tool call 在整个 subagent 运行期间都处于 pending（附录 C.8），单独设上限会误杀 subagent。这类 tool call 期间 kiro 没有任何活动时，仍由 `stall_timeout_ms` 判定卡死。
 
 终端命令运行超过 `max_tool_runtime_ms` 时，只结束这一条命令的进程组。kiro 会收到退出状态并自行处理，整次运行不判定为失败。同一条命令文本连续两次因超时被结束，计一次失败。
 
 **取消**（卡死、issue 变为非派发状态或 closed、人工退回或取消、Symphony 关闭时）：
 1. 发送 `session/cancel`；
 2. 逐个结束本次运行的终端命令进程组（kiro 收到 cancel 后不会自己结束命令，附录 C）；
-3. 等待 5 秒，结束 kiro 的进程组。
+3. 关闭 kiro 的 stdin，等待 5 秒，结束 kiro 的进程组（同时结束 kiro 启动的 MCP server 等子进程）。
 
-worker 的 tokio task 被 abort 时，同样执行第 2、3 步。
+worker 的 tokio task 被 abort 时（包括在第 3 步的等待中被 abort），由 `AcpClient` 的 `Drop` 立即执行第 2、3 步的结束操作。
 
-**重启清理**：rust-platform 启动时，扫描所有 workspace 的 `.symphony/run.json`，按"进程组 ID + 启动时间"确认是本系统遗留的进程，逐个结束并清空记录，之后才开始派发。workspace lock 记录持有者的 pid 和启动时间，只在同一进程生命周期内可重入。
+**重启清理**：rust-platform 启动时，扫描所有 workspace 的 `.symphony/run.json`，按"进程组 ID + 启动时间"确认是本系统遗留的进程，逐个结束并清空记录，之后才开始派发。issue lock 仍被其他存活进程持有的 workspace（同一 root 下的 testing worker）跳过。workspace lock 记录持有者的 pid 和启动时间，只在同一进程生命周期内可重入。
 
 ### 5.5 只读阶段
 
@@ -479,6 +480,7 @@ spec 和 plan 阶段：
 | `refusal` | 失败计数加 1 |
 | `cancelled` | 按取消原因处理：卡死计一次失败，其他不计 |
 | 启动失败、进程异常退出、协议错误 | 失败计数加 1，按现有指数退避重试（10 秒起，封顶 5 分钟） |
+| `session/prompt` 返回错误且 `data.retryErrorType` 为 `TRANSIENT`（例如 `ServerConnectionResetError`，附录 C.8） | 不计失败，按退避重试 |
 | 运行后校验发现非法 label 迁移 | 回滚 label，失败计数加 1 |
 | kiro-cli 登录过期 | 停止全部派发，不计入任何任务的失败次数（见下） |
 
@@ -491,7 +493,7 @@ spec 和 plan 阶段：
 - 达到 `max_consecutive_failures` 时加 `symphony/failed`，进收件箱。
 
 **登录过期**：
-- 识别到登录过期的错误时（具体错误形式见第 12 章），停止全部派发；正在运行的任务被取消，但不计失败；收件箱发系统告警。
+- 识别到登录过期的错误时，停止全部派发；正在运行的任务被取消，但不计失败；收件箱发系统告警。已确认的形式：未登录时 kiro-cli 在回复 `initialize` 之前以退出码 1 退出，stderr 为 `You are not logged in, please log in with kiro-cli login`（附录 C.8）。运行中途 token 过期时的形式尚未实测（第 12 章）。
 - Symphony 每 5 分钟执行一次 `kiro-cli whoami`，成功后自动恢复派发；收件箱也提供"恢复"按钮。
 - 重新登录由运维按部署文档在服务器上完成。
 
@@ -575,7 +577,7 @@ spec 和 plan 阶段：
 | 层 | 来源 | 内容 | 注入方式 |
 |---|---|---|---|
 | 组织层 | org-config 仓库 | 调度层规则（label、状态迁移、标记格式）、安全规则、Issue/Task 规范、集成分支、验证与合并规则 | 每次派发前写入 workspace 的 `.kiro/steering/symphony-org.md`，加入 `.git/info/exclude`，不会被提交 |
-| 仓库层 | 目标仓库默认分支上的 `AGENTS.md` | 构建、测试、验证入口、目录约定、项目特有规则 | 仓库自带，kiro 原生加载 |
+| 仓库层 | 目标仓库默认分支上的 `AGENTS.md` | 构建、测试、验证入口、目录约定、项目特有规则 | single_root：仓库自带，kiro 原生加载。multi_repo：kiro 只加载 workspace 根目录的 AGENTS.md，不加载子目录仓库的（附录 C.8），所以仍由 `repo_instructions.rs` 把各可写仓库默认分支上的 AGENTS.md 作为前缀注入 prompt |
 | 兜底层 | Symphony 内置模板 + 项目设置中的构建和验证命令 | 仓库没有 AGENTS.md 时代替仓库层 | Symphony 写入 workspace 的 `AGENTS.md`，加入 `.git/info/exclude`，不会被提交 |
 
 - **调度层规则和安全规则不能被仓库层覆盖**，包括：父 Issue 的状态 label、`symphony/*` label、3.2 的迁移权限、各类 `symphony:*` 标记格式、`Symphony-Test` trailer、只读阶段的约束。
@@ -754,7 +756,7 @@ flowchart TB
 | `work_branch`、`branch_matches`、Rework `-rN` 切换 | pre-push：开发阶段只拦截默认分支、只读阶段拦截一切；single_root 也安装 | 指数退避重试 |
 | `pre_run_cleanup` 的 label 清理 | GitLab 适配器：解析 `state`、`issue_type=issue`、label 事件查询、受保护分支和成员角色查询、MR 落后提交数、pipeline 状态 | |
 | turn loop 和 `max_turns` | WORKFLOW 格式改为每阶段一份 prompt；模板变量 `stage`、`run_index`、`is_continuation`、`failure_count` | |
-| `repo_instructions.rs` 的 prompt 前缀注入 | 兜底 AGENTS.md 和组织层规则 `symphony-org.md` 写入 workspace（7.1） | |
+| `repo_instructions.rs` 中 legacy 布局（`repo/`）的部分 | 兜底 AGENTS.md 和组织层规则 `symphony-org.md` 写入 workspace（7.1） | `repo_instructions.rs` 在 multi_repo 下的 prompt 前缀注入（7.1、附录 C.8） |
 | teamwork 配置解析 | 合并器（第 6 章） | |
 | legacy 布局对新流程的支持 | 运行记录文件与 `/api/v1/runs`；`RunningRow` 增加 `credit_used` 和当前命令；`CodexEventUpdate` 增加 credit 字段 | |
 | | 登录过期识别与 `whoami` 健康探针 | |
@@ -811,7 +813,7 @@ flowchart TB
 |---|---|---|
 | P0 ✅ | 实测 kiro-cli acp，核实重试上限 | 已完成，见附录 C |
 | 第 0 步 | 跑现有测试基线。部署机器是干净的环境，个人配置检测在部署时按上线条件核对 | 记录基线中原本就失败的测试 |
-| P1 | `AcpClient` 替换 `CodexClient`；进程模型；运行环境；第 12 章中与 kiro 相关的待验证项 | 用假 ACP server 的单元和集成测试通过；第 11 章中与进程相关的前 5 个场景通过 |
+| P1 ✅ | `AcpClient` 替换 `CodexClient`；进程模型；运行环境；第 12 章中与 kiro 相关的待验证项 | 用假 ACP server 的单元和集成测试通过；第 11 章中与进程相关的前 5 个场景通过。已完成，见附录 C.8 |
 | P2 | 稳定性问题 S1 到 S15；派发前核对与运行后校验；失败计数与进展检查；合并器 | 第 11 章其余场景用模拟数据通过 |
 | P3 | org-config 全部内容（组织层规则、阶段 prompt、兜底 AGENTS.md、模板、skill）；AGENTS.md 分层注入；项目接入与每月巡检 issue | 真实 kiro 在测试项目上跑通 spec、plan、开发三个阶段，产出最终 MR 并进入 Merging |
 | P4 | 关卡改为 issue 承载；新建需求、收件箱、需求详情、退回与取消；告警信号生成需求 | 从提需求到需求合并，全程不需要打开 GitLab 页面 |
@@ -835,7 +837,7 @@ flowchart TB
 | 杀掉 kiro-cli 进程 | 本次运行记为失败；终端命令的进程组全部结束；按退避重试 |
 | 杀掉 Symphony 后重启 | 重启后遗留的 kiro 和终端进程全部结束；之后同一 issue 只有一个 worker |
 | 终端命令 10 分钟无输出但仍在运行 | 不判定卡死 |
-| kiro 有一个非终端 tool call 一直不结束 | `max_pending_tool_ms` 后判定卡死 |
+| kiro 有一个非终端 tool call（MCP、web）一直不结束，期间没有任何活动 | `stall_timeout_ms` 后判定卡死 |
 | 终端命令超过 `max_tool_runtime_ms` | 只结束这条命令；kiro 收到退出状态；运行继续 |
 | kiro-cli 启动失败 | 失败计数加 1；3 次后加 `symphony/failed` |
 | 登录过期 | 停止全部派发；不计失败；`whoami` 成功后自动恢复 |
@@ -852,15 +854,21 @@ flowchart TB
 
 ## 12. 待验证事项
 
-以下在 P1 中实测，结果补充到附录 C：
+P1 中实测的结论见附录 C.8：
 
-- v3 engine 的工具授权规则：实测中没有收到权限请求，需要确认默认策略和配置方式。
-- v3 engine 下 subagent 执行的命令是否同样走客户端终端。
-- 登录过期时 `session/new` 或 `session/prompt` 返回的错误，用于 5.6 的识别。
-- `--auth-method cli` 下 kiro 是否会向客户端调用 `_kiro/auth/getAccessToken`（stderr 中出现过 `acp-callback` 字样）；如果会，客户端是否需要实现。
-- 多个 `kiro-cli acp` 进程同时运行时，登录状态和本地数据库是否冲突。
-- `SAFETY_RULES` 写入组织层规则文件后，在 subagent 中是否同样生效。
-- **合规**：kiro 日志中出现 `remote_sessions`（`https://app.kiro.dev`）和 `content_collection enabled`。需要确认会外发哪些数据、能否关闭，并由公司合规部门确认。
+| 事项 | 结论 |
+|---|---|
+| v3 engine 的工具授权规则 | 执行命令、写文件、启动 subagent 都没有收到权限请求。Symphony 收到时选 `allow_once`。配置方式未确认，不影响第一期 |
+| subagent 执行的命令是否走客户端终端 | 是，并且使用主 session 的 sessionId |
+| 登录状态丢失时的错误 | 未登录时 kiro-cli 以退出码 1 退出，stderr 为 `You are not logged in, please log in with kiro-cli login`。**仍待验证**：运行中途 token 过期时 `session/prompt` 返回什么 |
+| `_kiro/auth/getAccessToken` | `--auth-method cli` 下从未调用，客户端不实现，收到时回复 -32601 |
+| 多个 `kiro-cli acp` 同时运行 | 3 个进程同时运行，登录和本地数据都没有冲突（单次短任务，长时间并发仍要在 P3 中观察） |
+| `SAFETY_RULES` 在 subagent 中是否生效 | 生效，subagent 能看到 workspace 的 `.kiro/steering/symphony-org.md` |
+
+仍待确认：
+
+- 运行中途 token 过期时的错误形式（P2 实现登录过期识别前补测）。
+- **合规**：kiro 日志中出现 `remote_sessions`（`https://app.kiro.dev`）和 `content_collection enabled`；同一会话的 `_kiro/governance/state` 通知却显示 `contentCollection: false`、`promptLogging: false`（企业管理员关闭）。需要确认会外发哪些数据、能否关闭，并由公司合规部门确认。
 
 ## 附录 A：决策记录
 
@@ -883,9 +891,9 @@ flowchart TB
 | 15 | 同一阶段组连续失败 3 次后转为 failed；失败计数持久化，只有审批通过或人工操作才清零 | 5.6 |
 | 16 | 连续 3 次运行没有进展，计一次失败 | 5.6 |
 | 17 | 用量只记录 credit，暂不设预算；跑一批真实需求后按 P95 确定 | 5.6 |
-| 18 | 不设一次运行的总时长上限；单条命令上限默认 4 小时，项目可调；无终端的 tool call 上限 30 分钟 | 5.2、5.4 |
+| 18 | 不设一次运行的总时长上限；单条命令上限默认 4 小时，项目可调 | 5.2、5.4 |
 | 19 | 每次运行只发一个 prompt，删除外层 `max_turns`，续跑由 continuation 完成 | 5.3 |
-| 20 | 卡死判定以 Symphony 执行的终端进程为准，结合活动信号和无终端 tool call 的时长 | 5.4 |
+| 20 | 卡死判定只看活动信号：有终端命令运行时由心跳维持活动；不对无终端的 tool call 单独设上限，避免误杀 subagent | 5.4 |
 | 21 | 每条终端命令一个进程组，进程组 ID 持久化，重启时清理 | 5.4 |
 | 22 | 权限请求只选 `allow_once` | 5.2 |
 | 23 | 不派发子 Task，同一父 Issue 只有一个 worker，需求内并行由 harness 调度 | 3.1、5.7 |
@@ -907,6 +915,8 @@ flowchart TB
 | 39 | 第一期部署在 macOS 上；Linux 和 Docker 放到后续版本 | 1.4、5.1 |
 | 40 | 不做过渡、不做最小化版本：全部功能在长期分支上完成，验收通过后一次性上线 | 10.1 |
 | 41 | 现有的 codex skills（symphony-commit、push、pull、land）不迁移：commit、push、pull 的规范并入组织层 AGENTS.md，land 由合并器取代。`deploy/codex-skills/` 由 Docker 镜像引用，随 Docker 一起在后续版本处理 | 6、9.4 |
+| 42 | multi_repo 下继续由 Symphony 把子目录仓库的 AGENTS.md 注入 prompt，因为 kiro 不加载它们 | 7.1、附录 C.8 |
+| 43 | Rust 侧的环境变量用排除名单（`KIRO_*` 等），白名单由 web-platform 启动 rust-platform 时负责 | 5.1 |
 
 ## 附录 B：已知并接受的风险
 
@@ -1005,3 +1015,38 @@ flowchart TB
 
 - `rust-platform/tests/multi_repo_http_auth.rs` 的 `partial_clone_checkout_authenticates_lazy_blob_fetch` 失败：`git config uploadpack.allowFilter true` 报 `fatal: not in a git directory`，与本机 git 环境有关。
 - `web-frontend/src/components/workbench/__tests__/FlowGatePanel.test.tsx` 运行时出现未处理错误 "Rendered fewer hooks than expected"。该组件在 P4 中改造。
+
+
+### C.8 P1 实测与测试结果
+
+2026-12-03，kiro-cli 2.20.1（KAS 0.54.3）。
+
+**AcpClient 对接真实 kiro-cli**（`rust-platform/tests/real_kiro_acp.rs`，标记为 `#[ignore]`，需要本机已登录 kiro-cli）：
+- 一次运行：kiro 通过客户端终端执行 `echo "$SYMPHONY_RUN_ID" > out.txt`，文件内容是本次的 run id；`stopReason` 为 `end_turn`；credit 0.17。上下文加载清单包含 workspace 的 `AGENTS.md` 和 `.kiro/steering/symphony-org.md`，kiro 回答出了 AGENTS.md 中的标记。本机账户的 6 个个人 steering 也被加载，`RunUsage::documents_outside` 把它们识别为 workspace 之外的文件。
+- 取消：`sleep 600` 运行中取消，kiro 和终端命令的进程组都被结束，`.symphony/run.json` 被删除。
+- 未登录：HOME 指向没有凭证的目录时，kiro-cli 在回复 `initialize` 前以退出码 1 退出，`AcpError::ProcessExit` 带回的 stderr 为 `You are not logged in, please log in with kiro-cli login`。
+
+**探针**（`/tmp/acp-probe/run11` 到 `run15`）：
+- subagent：主 agent 调用 `Sub-agent: general-task-execution` 工具。subagent 的命令同样走 `terminal/create`；subagent 的事件和终端请求都使用主 session 的 sessionId。这个 tool call 从开始到 subagent 结束一直处于 pending。subagent 回答出了 `.kiro/steering/symphony-org.md` 和 AGENTS.md 中的标记。
+- multi_repo：workspace 根目录和 `fe/`、`be/` 子目录各放一个 AGENTS.md。`_kiro/steering/documents_changed` 列出了全部三个，但 `steering_inclusion` 只包含根目录的那个；agent 执行 `cat fe/a.txt` 之后也没有加载 `fe/AGENTS.md`，只回答出根目录的标记。
+- 3 个 `kiro-cli acp` 同时运行，都正常结束。
+- 所有 v3 运行中都没有出现 `session/request_permission` 和 `_kiro/auth/getAccessToken`。
+- 有一次 `session/prompt` 返回错误 `{"code":-32000,"message":"Your connection was interrupted. Please try again in a moment.","data":{"errorType":"ServerConnectionResetError","retryErrorType":"TRANSIENT"}}`，当时 subagent 已经执行完命令，`turn_completion` 的 `status` 为 `failed`。这是 5.6 中 TRANSIENT 一行的依据。
+
+**第 11 章前 5 个场景的覆盖**：
+
+| 场景 | 测试 |
+|---|---|
+| 杀掉 kiro-cli 进程 | `acp_client::harness_exit_fails_the_prompt_and_shutdown_ends_its_commands`：假 server 以退出码 3 退出，运行返回失败，终端命令的进程组被结束；退避重试沿用 orchestrator 现有逻辑 |
+| 杀掉 Symphony 后重启 | `terminal::reaps_recorded_groups_and_skips_reused_pids`、`terminal::reap_skips_workspaces_whose_issue_lock_is_held`。只到函数级，没有真正 kill -9 rust-platform 进程后重启 |
+| 终端命令长时间无输出 | `acp_client::heartbeat_is_sent_while_a_terminal_command_runs`（心跳间隔改为 100 毫秒） |
+| 非终端 tool call 一直不结束且无活动 | 沿用 `tests/unit/reconciler_tests.rs` 的卡死判定测试；取消后的清理见 `acp_client::cancel_ends_terminal_commands_and_the_harness_group` |
+| 终端命令超过 `max_tool_runtime_ms` | `acp_client::command_over_runtime_limit_is_ended_and_the_run_continues`、`terminal::runtime_limit_kills_the_whole_group` |
+
+**全量测试**：在 `4a19267` 上运行 `cargo test --workspace --no-fail-fast`，1402 个通过，1 个失败，58 个忽略。失败的仍是基线中的 `partial_clone_checkout_authenticates_lazy_blob_fetch`，没有新增失败。与基线相比的变化都来自删除和新增的测试：
+- 删除测试目标 `ai_review`（13 个）和 `review_output`（6 个）；
+- `unit_tests` 从 272 个变为 225 个（删除 `codex_protocol_tests` 的 47 个）；
+- `self_verification_runner` 从 8 个变为 5 个（删除 3 个 AI 审查测试）；
+- lib 单元测试从 237 个变为 254 个（新增 acp_client、terminal、harness_env、org_rules 等测试，删除 codex_client、ai_review 和 review/teamwork 配置的测试）。
+
+`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings` 通过。P1 没有改动 web-frontend，未重跑前端测试。
