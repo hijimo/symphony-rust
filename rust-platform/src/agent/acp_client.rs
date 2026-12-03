@@ -192,7 +192,7 @@ impl AcpOptions {
             command: config.command.clone(),
             cwd: cwd.to_path_buf(),
             env,
-            mcp_servers: Vec::new(),
+            mcp_servers: config.mcp_servers.clone(),
             handshake_timeout: Duration::from_millis(config.handshake_timeout_ms),
             max_tool_runtime: Duration::from_millis(config.max_tool_runtime_ms),
             heartbeat_interval: HEARTBEAT_INTERVAL,

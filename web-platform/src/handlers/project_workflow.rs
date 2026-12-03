@@ -38,6 +38,10 @@ pub async fn get_workflow(
             _ => Platform::GitLab,
         };
         let repos = resolve_active_repos(&state.repo, &project).await?;
+        let req_settings = crate::sdlc::requirement::settings::RenderSettings::for_project(
+            &state.repo.pool(),
+            &project,
+        )?;
         let ctx = WorkflowTemplateContext {
             platform,
             project_slug: format!("{}/{}", project.namespace, project.repo_name),
@@ -61,7 +65,7 @@ pub async fn get_workflow(
                 block_important: project.ai_review_block,
             },
         };
-        templates::render_template(&ctx)
+        templates::render_with_settings(&ctx, &req_settings)
     };
 
     let response = WorkflowResponse {
@@ -122,6 +126,10 @@ pub async fn update_workflow(
             _ => Platform::GitLab,
         };
         let repos = resolve_active_repos(&state.repo, &project).await?;
+        let req_settings = crate::sdlc::requirement::settings::RenderSettings::for_project(
+            &state.repo.pool(),
+            &project,
+        )?;
         let ctx = WorkflowTemplateContext {
             platform,
             project_slug: format!("{}/{}", project.namespace, project.repo_name),
@@ -145,7 +153,7 @@ pub async fn update_workflow(
                 block_important: project.ai_review_block,
             },
         };
-        templates::render_template(&ctx)
+        templates::render_with_settings(&ctx, &req_settings)
     };
 
     let response = WorkflowResponse {
@@ -182,6 +190,10 @@ pub async fn reset_workflow(
         _ => Platform::GitLab,
     };
     let repos = resolve_active_repos(&state.repo, &project).await?;
+    let req_settings = crate::sdlc::requirement::settings::RenderSettings::for_project(
+        &state.repo.pool(),
+        &project,
+    )?;
     let ctx = WorkflowTemplateContext {
         platform,
         project_slug: format!("{}/{}", project.namespace, project.repo_name),
@@ -205,7 +217,7 @@ pub async fn reset_workflow(
             block_important: project.ai_review_block,
         },
     };
-    let content = templates::render_template(&ctx);
+    let content = templates::render_with_settings(&ctx, &req_settings);
 
     let response = WorkflowResponse {
         template_mode: "default".to_string(),

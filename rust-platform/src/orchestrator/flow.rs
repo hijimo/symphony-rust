@@ -51,6 +51,10 @@ pub struct FlowSettings {
     pub protection_check_ttl: Duration,
     /// Changed paths that send a final MR to Merge Review (design §6.2).
     pub protected_paths: Vec<String>,
+    /// Account of the harness token (`SYMPHONY_HARNESS_USER`), when the
+    /// harness does not use the project token (design §6.1). Its label
+    /// changes and comments are the agent's, like the token user's.
+    pub harness_user: Option<String>,
 }
 
 impl Default for FlowSettings {
@@ -68,7 +72,22 @@ impl Default for FlowSettings {
                 .iter()
                 .map(|p| p.to_string())
                 .collect(),
+            harness_user: None,
         }
+    }
+}
+
+impl FlowContext {
+    /// Accounts whose actions are the agent's: the token user and, with a
+    /// harness token, its account.
+    pub fn agent_users(&self, token_user: &str) -> Vec<String> {
+        let mut v = vec![token_user.to_string()];
+        if let Some(h) = self.settings.harness_user.as_ref().filter(|h| !h.is_empty()) {
+            if h != token_user {
+                v.push(h.clone());
+            }
+        }
+        v
     }
 }
 
@@ -309,9 +328,10 @@ impl Orchestrator {
         {
             return false;
         }
+        let agents = flow.agent_users(&user);
         let Some(answer) = notes
             .iter()
-            .find(|n| !n.system && n.created_at > blocked_at && n.author != user)
+            .find(|n| !n.system && n.created_at > blocked_at && !agents.contains(&n.author))
         else {
             return false;
         };
@@ -387,7 +407,7 @@ impl Orchestrator {
             issue,
             stage,
             &flow.settings.fast_labels,
-            &user,
+            &flow.agent_users(&user),
         )
         .await
         .map_err(|e| Admission::Hold(e.to_string()))?;
@@ -485,7 +505,7 @@ impl Orchestrator {
                     continue;
                 }
             }
-            let result = match flow.api.default_branch(repo).await {
+            let mut result = match flow.api.default_branch(repo).await {
                 Ok(branch) => match flow.api.protected_branch(repo, &branch).await {
                     Ok(Some(p)) if p.blocks_developers() => Ok(()),
                     Ok(_) => Err(format!(
@@ -497,6 +517,18 @@ impl Orchestrator {
                 Err(e) if e.is_transient() => return Err(e.to_string()),
                 Err(e) => Err(format!("{repo}: {e}")),
             };
+            // The harness account must not be able to merge (design §6.1).
+            if let (Ok(()), Some(h)) = (&result, flow.settings.harness_user.as_deref()) {
+                result = match flow.api.member_access_level(repo, h).await {
+                    Ok(Some(level)) if level <= 30 => Ok(()),
+                    Ok(Some(level)) => Err(format!(
+                        "harness token 账户 {h} 在 {repo} 的角色（{level}）高于 Developer"
+                    )),
+                    Ok(None) => Err(format!("harness token 账户 {h} 不是 {repo} 的成员")),
+                    Err(e) if e.is_transient() => return Err(e.to_string()),
+                    Err(e) => Err(format!("{repo}: {e}")),
+                };
+            }
             if let Err(p) = &result {
                 problems.push(p.clone());
             }
@@ -955,6 +987,7 @@ impl Orchestrator {
             return None;
         }
         let user = self.token_user(flow).await?;
+        let agents = flow.agent_users(&user);
         // Allow for clock skew between Symphony and GitLab.
         let since = entry.started_at_utc - chrono::Duration::seconds(30);
         // A person acted in Symphony (send back, cancel) during the run:
@@ -978,7 +1011,7 @@ impl Orchestrator {
                 .rev()
                 .filter(|e| e.created_at >= since && e.label.eq_ignore_ascii_case(label))
                 .find(|e| e.action == crate::flow::LabelAction::Add)
-                .is_some_and(|e| e.user == user)
+                .is_some_and(|e| agents.contains(&e.user))
         };
         let mut changes = Vec::new();
         if !stage_ok {
@@ -991,7 +1024,7 @@ impl Orchestrator {
                     .rev()
                     .filter(|e| e.created_at >= since && e.label.eq_ignore_ascii_case(from.label()))
                     .find(|e| e.action == crate::flow::LabelAction::Remove)
-                    .is_some_and(|e| e.user == user),
+                    .is_some_and(|e| agents.contains(&e.user)),
             };
             if agent_moved {
                 changes.push(format!("{} -> {to_label}", from.label()));

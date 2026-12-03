@@ -16,7 +16,42 @@ const DROPPED_NAMES: &[&str] = &[
     "RUST_LOG",
     // web-platform's internal API token (approval records).
     "SYMPHONY_INTERNAL_TOKEN",
+    // The harness token reaches the harness as GITLAB_TOKEN (design §6.1).
+    "SYMPHONY_HARNESS_TOKEN",
+    "SYMPHONY_HARNESS_USER",
 ];
+
+/// Token the harness uses for GitLab: `SYMPHONY_HARNESS_TOKEN` when set
+/// (a Developer account, design §6.1), else the project token.
+pub fn harness_token<I>(parent: I) -> Option<String>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let vars: Vec<(String, String)> = parent.into_iter().collect();
+    let get = |name: &str| {
+        vars.iter()
+            .find(|(k, v)| k == name && !v.trim().is_empty())
+            .map(|(_, v)| v.trim().to_string())
+    };
+    get("SYMPHONY_HARNESS_TOKEN").or_else(|| get("GITLAB_TOKEN"))
+}
+
+/// Git authentication of the harness's own git commands: only Symphony's
+/// askpass helper with `token`, no personal credential helper (keychain),
+/// no prompts.
+pub fn git_credentials(askpass: &std::path::Path, token: &str) -> Vec<(String, String)> {
+    [
+        ("GIT_ASKPASS", askpass.to_string_lossy().to_string()),
+        ("SYMPHONY_GIT_TOKEN", token.to_string()),
+        ("GIT_TERMINAL_PROMPT", "0".to_string()),
+        ("GIT_CONFIG_COUNT", "1".to_string()),
+        ("GIT_CONFIG_KEY_0", "credential.helper".to_string()),
+        ("GIT_CONFIG_VALUE_0", String::new()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
+}
 
 fn is_dropped(name: &str) -> bool {
     DROPPED_NAMES.contains(&name) || DROPPED_PREFIXES.iter().any(|p| name.starts_with(p))
@@ -29,11 +64,22 @@ pub fn harness_env<I>(parent: I, extra: &[(String, String)]) -> Vec<(String, Str
 where
     I: IntoIterator<Item = (String, String)>,
 {
+    let parent: Vec<(String, String)> = parent.into_iter().collect();
+    let harness = parent
+        .iter()
+        .find(|(k, v)| k == "SYMPHONY_HARNESS_TOKEN" && !v.trim().is_empty())
+        .map(|(_, v)| v.trim().to_string());
     let mut env: Vec<(String, String)> = parent
         .into_iter()
         .filter(|(k, _)| !is_dropped(k))
         .filter(|(k, _)| !extra.iter().any(|(e, _)| e == k))
+        .filter(|(k, _)| !(harness.is_some() && k == "GITLAB_TOKEN"))
         .collect();
+    if let Some(token) = harness {
+        if !extra.iter().any(|(e, _)| e == "GITLAB_TOKEN") {
+            env.push(("GITLAB_TOKEN".to_string(), token));
+        }
+    }
     env.extend(extra.iter().cloned());
     // glab takes only the host from GITLAB_HOST and uses https unless
     // API_PROTOCOL says otherwise; the deploy machine has no glab config.
@@ -116,5 +162,35 @@ mod tests {
             &kv(&[("SYMPHONY_RUN_ID", "run-1")]),
         );
         assert_eq!(env, kv(&[("PATH", "/bin"), ("SYMPHONY_RUN_ID", "run-1")]));
+    }
+
+    #[test]
+    fn a_harness_token_replaces_the_project_token() {
+        let parent = kv(&[
+            ("GITLAB_TOKEN", "owner"),
+            ("SYMPHONY_HARNESS_TOKEN", "dev-bot"),
+            ("SYMPHONY_HARNESS_USER", "kiro-bot"),
+        ]);
+        let env = harness_env(parent.clone(), &[]);
+        assert_eq!(env, kv(&[("GITLAB_TOKEN", "dev-bot")]));
+        assert_eq!(harness_token(parent).as_deref(), Some("dev-bot"));
+        assert_eq!(
+            harness_token(kv(&[("GITLAB_TOKEN", "owner"), ("SYMPHONY_HARNESS_TOKEN", " ")])).as_deref(),
+            Some("owner")
+        );
+        assert_eq!(harness_token(Vec::new()), None);
+    }
+
+    #[test]
+    fn git_uses_only_the_askpass_helper() {
+        let env = git_credentials(std::path::Path::new("/ws/.symphony/askpass/git-askpass.sh"), "tok");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("GIT_ASKPASS"), Some("/ws/.symphony/askpass/git-askpass.sh"));
+        assert_eq!(get("SYMPHONY_GIT_TOKEN"), Some("tok"));
+        assert_eq!(get("GIT_TERMINAL_PROMPT"), Some("0"));
+        // Personal credential helpers (keychain) are reset for the harness.
+        assert_eq!(get("GIT_CONFIG_COUNT"), Some("1"));
+        assert_eq!(get("GIT_CONFIG_KEY_0"), Some("credential.helper"));
+        assert_eq!(get("GIT_CONFIG_VALUE_0"), Some(""));
     }
 }

@@ -341,3 +341,31 @@ pub async fn admission(
     let ctx = Ctx::new(&state, &claims, project_id).await?;
     ok(intent::refresh_admission(&ctx, iid).await?)
 }
+
+// ---------------------------------------------------------- harness settings
+
+use crate::sdlc::requirement::settings;
+
+/// `GET /api/projects/{id}/harness-settings` (members; never the token).
+pub async fn get_harness_settings(
+    State(state): State<AppState>,
+    claims: axum::Extension<Claims>,
+    Path(project_id): Path<i64>,
+) -> ApiResult {
+    crate::middleware::project_access::require_project_member(&claims, project_id, &state.repo)
+        .await?;
+    ok(settings::load(&state.repo.pool(), project_id)?)
+}
+
+/// `PUT /api/projects/{id}/harness-settings` (project owners).
+pub async fn put_harness_settings(
+    State(state): State<AppState>,
+    claims: axum::Extension<Claims>,
+    Path(project_id): Path<i64>,
+    Json(b): Json<settings::SettingsUpdate>,
+) -> ApiResult {
+    crate::middleware::project_access::require_project_owner(&claims, project_id, &state.repo)
+        .await?;
+    let ctx = Ctx::new(&state, &claims, project_id).await?;
+    ok(settings::save(&ctx, b).await?)
+}

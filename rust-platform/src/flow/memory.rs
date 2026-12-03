@@ -36,6 +36,8 @@ pub struct MemoryRepo {
     pub merged: Vec<(u64, String)>,
     /// Merge of these MR iids fails.
     pub fail_merge: Vec<u64>,
+    /// username -> access level
+    pub members: BTreeMap<String, u32>,
 }
 
 #[derive(Debug, Default)]
@@ -310,6 +312,18 @@ impl FlowApi for MemoryFlowApi {
             .repos
             .get(project)
             .and_then(|r| r.protected.clone()))
+    }
+
+    async fn member_access_level(
+        &self,
+        project: &str,
+        username: &str,
+    ) -> Result<Option<u32>, FlowError> {
+        Ok(self
+            .call("member_access_level")?
+            .repos
+            .get(project)
+            .and_then(|r| r.members.get(username).copied()))
     }
 
     async fn branch_sha(&self, project: &str, branch: &str) -> Result<Option<String>, FlowError> {

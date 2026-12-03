@@ -216,7 +216,14 @@ pub async fn spawn_symphony(
                 block_important: project.ai_review_block,
             },
         };
-        templates::render_template(&ctx)
+        let rendered = templates::render_template(&ctx);
+        if platform == Platform::GitLab {
+            let settings =
+                crate::sdlc::requirement::settings::RenderSettings::for_project(&repo.pool(), project)?;
+            templates::apply_requirement_settings(&rendered, &settings)
+        } else {
+            rendered
+        }
     };
 
     let workflow_path = workspace_dir.join("WORKFLOW.md");
@@ -251,6 +258,14 @@ pub async fn spawn_symphony(
                 "SYMPHONY_INTERNAL_TOKEN",
                 crate::sdlc::requirement::internal::token(encryption_key, project.id),
             );
+            // Developer-role harness token (design §6.1); rust-platform
+            // gives it to the harness as GITLAB_TOKEN.
+            if let Some((harness_token, harness_user)) =
+                crate::sdlc::requirement::settings::harness_token(&repo.pool(), encryption_key, project.id)?
+            {
+                cmd.env("SYMPHONY_HARNESS_TOKEN", harness_token);
+                cmd.env("SYMPHONY_HARNESS_USER", harness_user);
+            }
         }
         Platform::GitHub => {
             cmd.env("GITHUB_TOKEN", &token);

@@ -1603,3 +1603,86 @@ async fn discarded_changes_of_a_read_only_run_are_reported_on_the_issue() {
     .await;
     assert_eq!(h.store.load("95").failures(stage::StageGroup::Spec), 0);
 }
+
+
+// ---------------------------------------------------------------------------
+// Harness token (design §6.1): the harness acts as its own account
+// ---------------------------------------------------------------------------
+
+fn with_harness_user(user: &str) -> FlowSettings {
+    FlowSettings {
+        harness_user: Some(user.to_string()),
+        ..settings()
+    }
+}
+
+#[tokio::test]
+async fn the_harness_account_s_illegal_label_change_is_rolled_back() {
+    let api = Arc::new(MemoryFlowApi::default());
+    api.add_issue(90, "d", &["doc:spec"]);
+    let h = start(api.clone(), with_harness_user("kiro-bot"), 5);
+    h.script.push(
+        90,
+        Step::ends(RunOutcome::Finished).after(|api| {
+            api.act_as("kiro-bot", |api| api.edit_labels(90, &["Todo"], &["doc:spec"]));
+        }),
+    );
+    h.until("rolled back", |h| {
+        h.store.load("90").failures(stage::StageGroup::Spec) == 1
+    })
+    .await;
+    assert!(has(&api.labels(90), "doc:spec"), "{:?}", api.labels(90));
+}
+
+#[tokio::test]
+async fn notes_by_the_harness_account_do_not_answer_questions() {
+    let api = Arc::new(MemoryFlowApi::default());
+    api.add_issue(91, "d", &["doc:spec", LABEL_BLOCKED]);
+    api.act_as("kiro-bot", |api| api.post_note(91, "我自己回答"));
+    let h = start(api.clone(), with_harness_user("kiro-bot"), 5);
+    h.tick().await;
+    h.idle().await;
+    assert_eq!(h.script.launches_of(91), 0);
+    assert!(has(&api.labels(91), LABEL_BLOCKED));
+}
+
+#[tokio::test]
+async fn development_waits_while_the_harness_account_is_above_developer() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let mut repo = MemoryRepo {
+        default_branch: "main".into(),
+        protected: Some(ProtectedBranch {
+            push_access_levels: vec![40],
+        }),
+        ..MemoryRepo::default()
+    };
+    repo.members.insert("kiro-bot".into(), 40);
+    api.add_repo("acme/app", repo);
+    api.add_issue(92, "d", &["In Progress"]);
+    let mut opts = Opts {
+        repos: vec!["acme/app".into()],
+        settings: with_harness_user("kiro-bot"),
+        ..Opts::default()
+    };
+    opts.settings.protection_check_ttl = Duration::ZERO;
+    let h = start_opts(api.clone(), opts);
+    h.tick().await;
+    h.idle().await;
+    assert_eq!(h.script.launches_of(92), 0);
+    let alerts = h.state().await.alerts;
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.kind == "branch_protection" && a.message.contains("kiro-bot")),
+        "{alerts:?}"
+    );
+    api.lock()
+        .repos
+        .get_mut("acme/app")
+        .unwrap()
+        .members
+        .insert("kiro-bot".into(), 30);
+    h.tick().await;
+    h.until("development dispatched", |h| h.script.launches_of(92) == 1)
+        .await;
+}

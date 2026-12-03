@@ -83,6 +83,9 @@ pub struct HarnessConfig {
     pub max_no_progress_runs: u32,
     /// Checks the kiro-cli login while dispatch is paused (design §5.6).
     pub login_check_command: String,
+    /// Project MCP servers, passed as `mcpServers` of `session/new`
+    /// (design §5.1, decision 36). Entries without a `name` are dropped.
+    pub mcp_servers: Vec<serde_json::Value>,
 }
 
 pub const DEFAULT_HARNESS_COMMAND: &str = "kiro-cli acp --agent-engine v3 --auth-method cli";
@@ -98,6 +101,7 @@ impl Default for HarnessConfig {
             max_consecutive_failures: 3,
             max_no_progress_runs: 3,
             login_check_command: DEFAULT_LOGIN_CHECK_COMMAND.to_string(),
+            mcp_servers: Vec::new(),
         }
     }
 }
@@ -808,7 +812,27 @@ fn parse_harness_config(agent: &HashMap<String, YamlValue>) -> HarnessConfig {
             "login_check_command",
             d.login_check_command,
         ),
+        mcp_servers: parse_mcp_servers(agent),
     }
+}
+
+/// `agent.mcp_servers`: a list of ACP `McpServer` objects with a `name`.
+fn parse_mcp_servers(agent: &HashMap<String, YamlValue>) -> Vec<serde_json::Value> {
+    let Some(YamlValue::Sequence(items)) = agent.get("mcp_servers") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match serde_json::to_value(item) {
+            Ok(v) if v.get("name").and_then(|n| n.as_str()).is_some_and(|n| !n.is_empty()) => {
+                Some(v)
+            }
+            _ => {
+                tracing::warn!("agent.mcp_servers: entry without a name ignored");
+                None
+            }
+        })
+        .collect()
 }
 
 /// Parse per-state concurrency map from the agent section.
@@ -908,6 +932,20 @@ mod tests {
         assert_eq!(config.harness.max_no_progress_runs, 3);
         assert_eq!(config.hooks.timeout_ms, 60_000);
         assert!(config.hooks.after_create.is_none());
+    }
+
+    #[test]
+    fn test_project_mcp_servers_go_to_the_session() {
+        // Rendered by web-platform as a JSON flow sequence (design §5.1).
+        let content = "---\ntracker:\n  kind: gitlab\n  api_key: k\n  project_slug: a/b\nagent:\n  mcp_servers: [{\"name\": \"docs\", \"command\": \"docs-mcp\", \"args\": [\"--ro\"], \"env\": []}, {\"command\": \"nameless\"}, \"bad\"]\n---\np\n";
+        let workflow = parse_workflow(content).unwrap();
+        let config = ServiceConfig::from_workflow(&workflow, Path::new("/tmp")).unwrap();
+        assert_eq!(
+            config.harness.mcp_servers,
+            vec![serde_json::json!({"name": "docs", "command": "docs-mcp", "args": ["--ro"], "env": []})]
+        );
+        let opts = crate::agent::acp_client::AcpOptions::new(&config.harness, Path::new("/w"), vec![]);
+        assert_eq!(opts.mcp_servers, config.harness.mcp_servers);
     }
 
     #[test]
@@ -1036,6 +1074,7 @@ Custom prompt.
                 max_consecutive_failures: 5,
                 max_no_progress_runs: 4,
                 login_check_command: DEFAULT_LOGIN_CHECK_COMMAND.to_string(),
+                mcp_servers: Vec::new(),
             }
         );
         assert_eq!(

@@ -13,6 +13,7 @@ pub mod inbox;
 pub mod intent;
 pub mod internal;
 pub mod runs;
+pub mod settings;
 pub mod signal;
 pub mod context;
 pub mod detail;

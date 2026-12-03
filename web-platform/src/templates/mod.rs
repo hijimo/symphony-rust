@@ -140,6 +140,88 @@ pub fn render_template_string(template: &str, ctx: &WorkflowTemplateContext) -> 
     }
 }
 
+/// [`render_template`] plus the requirement-flow settings on GitLab.
+pub fn render_with_settings(
+    ctx: &WorkflowTemplateContext,
+    settings: &crate::sdlc::requirement::settings::RenderSettings,
+) -> String {
+    let rendered = render_template(ctx);
+    if ctx.platform == Platform::GitLab {
+        apply_requirement_settings(&rendered, settings)
+    } else {
+        rendered
+    }
+}
+
+/// Project settings of the requirement flow in the generated GitLab
+/// WORKFLOW (harness refactor appendix D.4): `agent.max_tool_runtime_ms`,
+/// `agent.mcp_servers`, `verify.command`, `gate.fast_labels`,
+/// `gate.protected_paths`. Values are JSON literals, which are valid YAML.
+pub fn apply_requirement_settings(
+    rendered: &str,
+    settings: &crate::sdlc::requirement::settings::RenderSettings,
+) -> String {
+    let mut out = rendered.to_string();
+    let mut agent = String::new();
+    if let Some(ms) = settings.max_tool_runtime_ms {
+        agent.push_str(&format!("  max_tool_runtime_ms: {ms}\n"));
+    }
+    if !settings.mcp_servers.is_empty() {
+        agent.push_str(&format!(
+            "  mcp_servers: {}\n",
+            serde_json::Value::Array(settings.mcp_servers.clone())
+        ));
+    }
+    if !agent.is_empty() {
+        out = insert_into_section(&out, "agent", &agent);
+    }
+    if let Some(cmd) = settings.verify_command.as_deref().filter(|c| !c.trim().is_empty()) {
+        out = insert_front_matter(&out, &format!("verify:\n  command: {}", yaml_str(cmd)));
+    }
+    let mut gate = Vec::new();
+    if !settings.fast_labels.is_empty() {
+        gate.push(format!(
+            "  fast_labels: {}",
+            serde_json::to_string(&settings.fast_labels).unwrap_or_else(|_| "[]".into())
+        ));
+    }
+    if !settings.protected_paths.is_empty() {
+        gate.push(format!(
+            "  protected_paths: {}",
+            serde_json::to_string(&settings.protected_paths).unwrap_or_else(|_| "[]".into())
+        ));
+    }
+    if !gate.is_empty() {
+        out = insert_front_matter(&out, &format!("gate:\n{}", gate.join("\n")));
+    }
+    out
+}
+
+/// Insert `lines` right after the `key:` line of a top-level front-matter
+/// section; append a new section when it does not exist.
+fn insert_into_section(rendered: &str, key: &str, lines: &str) -> String {
+    let Some(rest) = rendered.strip_prefix("---\n") else {
+        return rendered.to_string();
+    };
+    let Some(end) = rest.find("\n---\n") else {
+        return rendered.to_string();
+    };
+    let header = format!("{key}:\n");
+    let fm = &rest[..end + 1];
+    let at = if fm.starts_with(&header) {
+        Some(0)
+    } else {
+        fm.find(&format!("\n{header}")).map(|i| i + 1)
+    };
+    match at {
+        Some(i) => {
+            let pos = 4 + i + header.len();
+            format!("{}{lines}{}", &rendered[..pos], &rendered[pos..])
+        }
+        None => insert_front_matter(rendered, &format!("{header}{}", lines.trim_end())),
+    }
+}
+
 /// Insert `section` before the closing front-matter delimiter.
 fn insert_front_matter(rendered: &str, section: &str) -> String {
     let Some(rest) = rendered.strip_prefix("---\n") else {
@@ -393,6 +475,57 @@ When the issue is in `In Progress` and the latest issue comment contains a `## T
 mod tests {
     use super::*;
 
+    fn gitlab_ctx() -> WorkflowTemplateContext {
+        WorkflowTemplateContext {
+            platform: Platform::GitLab,
+            project_slug: "team/app".to_string(),
+            platform_host: "https://gitlab.example.com".to_string(),
+            workspace_root: "/ws/1".to_string(),
+            max_concurrent_agents: 2,
+            default_branch: "main".to_string(),
+            hooks_after_create: None,
+            hooks_before_remove: None,
+            codex_command: None,
+            codex_approval_policy: None,
+            codex_sandbox: None,
+            testing_enabled: false,
+            testing_max_turns: None,
+            repos: vec![],
+            validation_gate: false,
+            ai_review: AiReviewSettings::default(),
+        }
+    }
+
+    #[test]
+    fn requirement_settings_are_rendered_as_valid_front_matter() {
+        let rendered = render_template(&gitlab_ctx());
+        let settings = crate::sdlc::requirement::settings::RenderSettings {
+            fast_labels: vec!["hotfix".into()],
+            protected_paths: vec!["scripts/verify.sh".into(), "codecov.yml".into()],
+            verify_command: Some("make verify \"all\"".into()),
+            max_tool_runtime_ms: Some(7_200_000),
+            mcp_servers: vec![serde_json::json!({"name": "docs", "command": "docs-mcp", "args": [], "env": []})],
+        };
+        let out = apply_requirement_settings(&rendered, &settings);
+        let fm = out
+            .strip_prefix("---\n")
+            .and_then(|r| r.split("\n---\n").next())
+            .unwrap();
+        let v: serde_yaml::Value = serde_yaml::from_str(fm).unwrap();
+        assert_eq!(v["agent"]["max_tool_runtime_ms"], 7_200_000);
+        assert_eq!(v["agent"]["max_concurrent_agents"], 2);
+        assert_eq!(v["agent"]["mcp_servers"][0]["name"], "docs");
+        assert_eq!(v["verify"]["command"], "make verify \"all\"");
+        assert_eq!(v["gate"]["fast_labels"][0], "hotfix");
+        assert_eq!(v["gate"]["protected_paths"][1], "codecov.yml");
+        // The prompt body is unchanged.
+        assert!(out.ends_with(rendered.split("\n---\n").nth(1).unwrap()));
+        // Nothing configured: nothing added.
+        assert_eq!(
+            apply_requirement_settings(&rendered, &Default::default()),
+            rendered
+        );
+    }
     #[test]
     fn test_render_github_template() {
         let ctx = WorkflowTemplateContext {

@@ -296,6 +296,16 @@ impl ProjectGitLab {
         ))
     }
 
+    /// Same project and host with another token (harness token check).
+    pub fn with_token(&self, token: &str) -> Self {
+        Self {
+            http: self.http.clone(),
+            host: self.host.clone(),
+            token: token.to_string(),
+            project: self.project.clone(),
+        }
+    }
+
     pub fn project_path(&self) -> &str {
         &self.project
     }

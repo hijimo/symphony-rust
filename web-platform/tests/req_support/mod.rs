@@ -118,6 +118,8 @@ pub struct FakeGitLab {
     pub requests: Mutex<Vec<String>>,
     /// Request paths (prefix) answered with 500.
     pub failing: Mutex<Vec<String>>,
+    /// Extra tokens -> username of their account (`GET /user`).
+    pub tokens: Mutex<BTreeMap<String, String>>,
     clock: AtomicU64,
     next_note: AtomicU64,
     /// Time of the first write; each write is 10 s later.
@@ -144,6 +146,7 @@ impl Default for FakeGitLab {
             uploads: Mutex::default(),
             requests: Mutex::default(),
             failing: Mutex::default(),
+            tokens: Mutex::default(),
             clock: AtomicU64::new(0),
             next_note: AtomicU64::new(100),
             clock_base: Mutex::new(
@@ -444,8 +447,19 @@ async fn log_and_fail(
     next.run(req).await
 }
 
-async fn current_user() -> Json<Value> {
-    Json(json!({"id": 1, "username": TOKEN_USER}))
+async fn current_user(State(st): State<GS>, headers: HeaderMap) -> Response {
+    let token = headers
+        .get("PRIVATE-TOKEN")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    if token == "owner-gitlab-token" {
+        return Json(json!({"id": 1, "username": TOKEN_USER})).into_response();
+    }
+    match st.tokens.lock().unwrap().get(&token) {
+        Some(u) => Json(json!({"id": 9, "username": u})).into_response(),
+        None => (StatusCode::UNAUTHORIZED, Json(json!({"message": "401 Unauthorized"}))).into_response(),
+    }
 }
 
 async fn find_users(State(st): State<GS>, Query(q): Q) -> Json<Value> {

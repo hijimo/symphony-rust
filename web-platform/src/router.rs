@@ -361,6 +361,10 @@ pub fn create_router_with_static_dir(state: AppState, static_dir: Option<PathBuf
         )
         .route("/api/inbox", get(requirements::inbox))
         .route(
+            "/api/projects/{id}/harness-settings",
+            get(requirements::get_harness_settings).put(requirements::put_harness_settings),
+        )
+        .route(
             "/api/projects/{id}/requirements/{iid}/review",
             get(requirements::review),
         )

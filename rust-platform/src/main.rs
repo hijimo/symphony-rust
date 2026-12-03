@@ -515,6 +515,11 @@ fn build_flow_context(
                 paths.extend(service_config.gate.protected_paths.iter().cloned());
                 paths
             },
+            // web-platform passes the harness token's account (design §6.1).
+            harness_user: std::env::var("SYMPHONY_HARNESS_USER")
+                .ok()
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty()),
             ..FlowSettings::default()
         },
     }))

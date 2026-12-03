@@ -717,6 +717,19 @@ impl AgentRunner {
         } else {
             Vec::new()
         };
+        // The harness's own git commands authenticate with its token through
+        // Symphony's askpass helper (design §6.1), not personal helpers.
+        let askpass = self
+            .workspace_mgr
+            .root()
+            .join(".symphony")
+            .join("askpass")
+            .join("git-askpass.sh");
+        if askpass.exists() {
+            if let Some(token) = harness_env::harness_token(std::env::vars()) {
+                env.extend(harness_env::git_credentials(&askpass, &token));
+            }
+        }
         let run_env = harness_env::current_harness_env(&env);
         extras.redactor = Redactor::from_env(&run_env);
         let options = AcpOptions::new(&service_config.harness, &ws.path, run_env);

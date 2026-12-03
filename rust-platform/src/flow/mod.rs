@@ -179,6 +179,13 @@ pub trait FlowApi: Send + Sync {
         project: &str,
         branch: &str,
     ) -> Result<Option<ProtectedBranch>, FlowError>;
+    /// Highest access level of `username` in `project` (inherited
+    /// included), `None` when not a member (design §6.1 harness token).
+    async fn member_access_level(
+        &self,
+        project: &str,
+        username: &str,
+    ) -> Result<Option<u32>, FlowError>;
     /// Head SHA of `branch`, `None` when it does not exist.
     async fn branch_sha(&self, project: &str, branch: &str) -> Result<Option<String>, FlowError>;
     /// Branches whose name contains `search`, with their head SHAs.

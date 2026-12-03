@@ -483,6 +483,25 @@ impl FlowApi for GitlabFlowApi {
         }
     }
 
+    async fn member_access_level(
+        &self,
+        project: &str,
+        username: &str,
+    ) -> Result<Option<u32>, FlowError> {
+        #[derive(Deserialize)]
+        struct M {
+            username: String,
+            access_level: u32,
+        }
+        let path = format!("/projects/{}/members/all", enc(project));
+        let members: Vec<M> = self.get_pages(&path, &[("query", username)]).await?;
+        Ok(members
+            .into_iter()
+            .filter(|m| m.username == username)
+            .map(|m| m.access_level)
+            .max())
+    }
+
     async fn branch_sha(&self, project: &str, branch: &str) -> Result<Option<String>, FlowError> {
         let path = format!(
             "/projects/{}/repository/branches/{}",
