@@ -8,6 +8,9 @@
 //! projects use this flow.
 
 pub mod anchor;
+pub mod context;
+pub mod detail;
+pub mod gates;
 pub mod gitlab;
 pub mod inbox;
 pub mod intent;
@@ -15,9 +18,6 @@ pub mod internal;
 pub mod runs;
 pub mod settings;
 pub mod signal;
-pub mod context;
-pub mod detail;
-pub mod gates;
 pub mod store;
 pub mod template;
 
@@ -144,7 +144,9 @@ pub fn stage_labels() -> Vec<String> {
 
 /// Whether `labels` contains `label` (case-insensitive, as GitLab compares).
 pub fn has_label<S: AsRef<str>>(labels: &[S], label: &str) -> bool {
-    labels.iter().any(|l| l.as_ref().eq_ignore_ascii_case(label))
+    labels
+        .iter()
+        .any(|l| l.as_ref().eq_ignore_ascii_case(label))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -302,7 +304,10 @@ mod tests {
             Stage::from_labels(&["doc:spec", "merging", "type/bug"]),
             Some(Stage::Merging)
         );
-        assert_eq!(Stage::from_labels(&["in progress"]), Some(Stage::InProgress));
+        assert_eq!(
+            Stage::from_labels(&["in progress"]),
+            Some(Stage::InProgress)
+        );
         assert_eq!(Stage::from_labels(&["type/bug"]), None);
         assert_eq!(Stage::parse("doc:plan-review"), Some(Stage::PlanReview));
         assert_eq!(

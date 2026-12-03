@@ -235,7 +235,12 @@ impl FakeGitLab {
     }
 
     pub fn set_description(&self, iid: u64, d: &str) {
-        self.issues.lock().unwrap().get_mut(&iid).unwrap().description = d.into();
+        self.issues
+            .lock()
+            .unwrap()
+            .get_mut(&iid)
+            .unwrap()
+            .description = d.into();
     }
 
     /// Label change made by `user` (with events).
@@ -287,13 +292,18 @@ impl FakeGitLab {
     pub fn add_note(&self, iid: u64, author: &str, body: &str) -> u64 {
         let id = self.next_note.fetch_add(1, Ordering::SeqCst);
         let at = self.tick();
-        self.notes.lock().unwrap().entry(iid).or_default().push(FNote {
-            id,
-            body: body.into(),
-            author: author.into(),
-            system: false,
-            created_at: at,
-        });
+        self.notes
+            .lock()
+            .unwrap()
+            .entry(iid)
+            .or_default()
+            .push(FNote {
+                id,
+                body: body.into(),
+                author: author.into(),
+                system: false,
+                created_at: at,
+            });
         id
     }
 
@@ -307,7 +317,12 @@ impl FakeGitLab {
     }
 
     pub fn notes_of(&self, iid: u64) -> Vec<FNote> {
-        self.notes.lock().unwrap().get(&iid).cloned().unwrap_or_default()
+        self.notes
+            .lock()
+            .unwrap()
+            .get(&iid)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Bodies of the notes containing `needle`.
@@ -324,8 +339,15 @@ impl FakeGitLab {
             let users = self.users.lock().unwrap();
             users.values().max().copied().unwrap_or(1) + 1
         };
-        self.users.lock().unwrap().entry(username.into()).or_insert(id);
-        self.members.lock().unwrap().insert(username.into(), access_level);
+        self.users
+            .lock()
+            .unwrap()
+            .entry(username.into())
+            .or_insert(id);
+        self.members
+            .lock()
+            .unwrap()
+            .insert(username.into(), access_level);
     }
 
     pub fn add_milestone(&self, title: &str) -> u64 {
@@ -441,7 +463,13 @@ async fn log_and_fail(
     let line = format!("{} {}", req.method(), req.uri());
     st.requests.lock().unwrap().push(line.clone());
     let path = req.uri().path().to_string();
-    if st.failing.lock().unwrap().iter().any(|f| path.contains(f.as_str())) {
+    if st
+        .failing
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|f| path.contains(f.as_str()))
+    {
         return (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
     }
     next.run(req).await
@@ -458,7 +486,11 @@ async fn current_user(State(st): State<GS>, headers: HeaderMap) -> Response {
     }
     match st.tokens.lock().unwrap().get(&token) {
         Some(u) => Json(json!({"id": 9, "username": u})).into_response(),
-        None => (StatusCode::UNAUTHORIZED, Json(json!({"message": "401 Unauthorized"}))).into_response(),
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"message": "401 Unauthorized"})),
+        )
+            .into_response(),
     }
 }
 
@@ -472,8 +504,10 @@ async fn find_users(State(st): State<GS>, Query(q): Q) -> Json<Value> {
 }
 
 async fn get_project() -> Json<Value> {
-    Json(json!({"id": 77, "path_with_namespace": PROJECT, "default_branch": "main",
-                "permissions": {"project_access": {"access_level": 50}}}))
+    Json(
+        json!({"id": 77, "path_with_namespace": PROJECT, "default_branch": "main",
+                "permissions": {"project_access": {"access_level": 50}}}),
+    )
 }
 
 async fn members(State(st): State<GS>, Query(q): Q) -> Json<Value> {
@@ -512,13 +546,20 @@ async fn list_issues(State(st): State<GS>, Query(q): Q) -> Json<Value> {
         })
         .collect();
     list.reverse();
-    Json(json!(list.iter().map(|i| issue_json(&st, i)).collect::<Vec<_>>()))
+    Json(json!(list
+        .iter()
+        .map(|i| issue_json(&st, i))
+        .collect::<Vec<_>>()))
 }
 
 async fn create_issue(State(st): State<GS>, Json(b): Json<Value>) -> Json<Value> {
     let labels = split(b.get("labels"));
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let iid = st.add_issue(b["title"].as_str().unwrap_or(""), b["description"].as_str().unwrap_or(""), &[]);
+    let iid = st.add_issue(
+        b["title"].as_str().unwrap_or(""),
+        b["description"].as_str().unwrap_or(""),
+        &[],
+    );
     st.relabel(iid, &refs, &[], TOKEN_USER);
     {
         let mut m = st.issues.lock().unwrap();
@@ -537,7 +578,11 @@ async fn get_issue(State(st): State<GS>, AxPath((_p, iid)): AxPath<(String, u64)
     let i = st.issues.lock().unwrap().get(&iid).cloned();
     match i {
         Some(i) => Json(issue_json(&st, &i)).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({"message": "404 Not found"}))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"message": "404 Not found"})),
+        )
+            .into_response(),
     }
 }
 
@@ -578,7 +623,11 @@ async fn update_issue(
     Json(issue_json(&st, &st.issue(iid))).into_response()
 }
 
-async fn list_notes(State(st): State<GS>, AxPath((_p, iid)): AxPath<(String, u64)>, Query(q): Q) -> Json<Value> {
+async fn list_notes(
+    State(st): State<GS>,
+    AxPath((_p, iid)): AxPath<(String, u64)>,
+    Query(q): Q,
+) -> Json<Value> {
     let page: usize = q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
     let per: usize = q.get("per_page").and_then(|p| p.parse().ok()).unwrap_or(20);
     let notes = st.notes_of(iid);
@@ -590,7 +639,11 @@ async fn list_notes(State(st): State<GS>, AxPath((_p, iid)): AxPath<(String, u64
         .collect::<Vec<_>>()))
 }
 
-async fn create_note(State(st): State<GS>, AxPath((_p, iid)): AxPath<(String, u64)>, Json(b): Json<Value>) -> Json<Value> {
+async fn create_note(
+    State(st): State<GS>,
+    AxPath((_p, iid)): AxPath<(String, u64)>,
+    Json(b): Json<Value>,
+) -> Json<Value> {
     let id = st.add_note(iid, TOKEN_USER, b["body"].as_str().unwrap_or(""));
     let n = st.notes_of(iid).into_iter().find(|n| n.id == id).unwrap();
     Json(note_json(&n))
@@ -606,26 +659,48 @@ async fn edit_note(
     Json(note_json(&n))
 }
 
-async fn label_events(State(st): State<GS>, AxPath((_p, iid)): AxPath<(String, u64)>, Query(q): Q) -> Json<Value> {
+async fn label_events(
+    State(st): State<GS>,
+    AxPath((_p, iid)): AxPath<(String, u64)>,
+    Query(q): Q,
+) -> Json<Value> {
     if q.get("page").map(String::as_str).unwrap_or("1") != "1" {
         return Json(json!([]));
     }
-    let ev = st.events.lock().unwrap().get(&iid).cloned().unwrap_or_default();
+    let ev = st
+        .events
+        .lock()
+        .unwrap()
+        .get(&iid)
+        .cloned()
+        .unwrap_or_default();
     Json(json!(ev
         .iter()
         .enumerate()
-        .map(|(n, e)| json!({"id": n + 1, "action": e.action, "label": {"name": e.label},
-                             "user": user(&e.user), "created_at": e.created_at}))
+        .map(
+            |(n, e)| json!({"id": n + 1, "action": e.action, "label": {"name": e.label},
+                             "user": user(&e.user), "created_at": e.created_at})
+        )
         .collect::<Vec<_>>()))
 }
 
-async fn links(State(st): State<GS>, AxPath((_p, iid)): AxPath<(String, u64)>, Json(b): Json<Value>) -> Json<Value> {
+async fn links(
+    State(st): State<GS>,
+    AxPath((_p, iid)): AxPath<(String, u64)>,
+    Json(b): Json<Value>,
+) -> Json<Value> {
     let target: u64 = b["target_issue_iid"]
         .as_str()
         .and_then(|s| s.parse().ok())
         .or_else(|| b["target_issue_iid"].as_u64())
         .unwrap_or_default();
-    st.issues.lock().unwrap().get_mut(&iid).unwrap().links.push(target);
+    st.issues
+        .lock()
+        .unwrap()
+        .get_mut(&iid)
+        .unwrap()
+        .links
+        .push(target);
     Json(json!({"source_issue": {"iid": iid}, "target_issue": {"iid": target}}))
 }
 
@@ -661,7 +736,11 @@ async fn repo_file(State(st): State<GS>, AxPath((_p, f)): AxPath<(String, String
             )
                 .into_response()
         }
-        None => (StatusCode::NOT_FOUND, Json(json!({"message": "404 File Not Found"}))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"message": "404 File Not Found"})),
+        )
+            .into_response(),
     }
 }
 
@@ -677,7 +756,11 @@ async fn upload(State(st): State<GS>, body: Bytes) -> Json<Value> {
     Json(json!({"alt": name, "url": url, "markdown": format!("![{name}]({url})")}))
 }
 
-async fn related_mrs(State(st): State<GS>, AxPath((_p, iid)): AxPath<(String, u64)>, Query(q): Q) -> Json<Value> {
+async fn related_mrs(
+    State(st): State<GS>,
+    AxPath((_p, iid)): AxPath<(String, u64)>,
+    Query(q): Q,
+) -> Json<Value> {
     if q.get("page").map(String::as_str).unwrap_or("1") != "1" {
         return Json(json!([]));
     }
@@ -711,7 +794,11 @@ async fn get_mr(State(st): State<GS>, AxPath((_p, iid)): AxPath<(String, u64)>) 
     }
 }
 
-async fn update_mr(State(st): State<GS>, AxPath((_p, iid)): AxPath<(String, u64)>, Json(b): Json<Value>) -> Response {
+async fn update_mr(
+    State(st): State<GS>,
+    AxPath((_p, iid)): AxPath<(String, u64)>,
+    Json(b): Json<Value>,
+) -> Response {
     let mut m = st.mrs.lock().unwrap();
     let Some(mr) = m.get_mut(&iid) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -728,10 +815,18 @@ async fn compare(State(st): State<GS>, Query(q): Q) -> Json<Value> {
     Json(json!({"commits": (0..n).map(|i| json!({"id": format!("c{i}")})).collect::<Vec<_>>()}))
 }
 
-async fn branch(State(st): State<GS>, method: Method, AxPath((_p, b)): AxPath<(String, String)>) -> Response {
+async fn branch(
+    State(st): State<GS>,
+    method: Method,
+    AxPath((_p, b)): AxPath<(String, String)>,
+) -> Response {
     let mut set = st.branches.lock().unwrap();
     if !set.contains(&b) {
-        return (StatusCode::NOT_FOUND, Json(json!({"message": "404 Branch Not Found"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"message": "404 Branch Not Found"})),
+        )
+            .into_response();
     }
     if method == Method::DELETE {
         set.remove(&b);
@@ -741,7 +836,10 @@ async fn branch(State(st): State<GS>, method: Method, AxPath((_p, b)): AxPath<(S
 }
 
 async fn graphql(State(st): State<GS>, Json(b): Json<Value>) -> Json<Value> {
-    let iid: u64 = b["variables"]["iid"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let iid: u64 = b["variables"]["iid"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let m = st.issues.lock().unwrap();
     let children: Vec<Value> = m
         .values()
@@ -767,20 +865,41 @@ pub async fn spawn_fake_gitlab(st: GS) -> String {
         .route(p, get(get_project))
         .route(&format!("{p}/members/all"), get(members))
         .route(&format!("{p}/issues"), get(list_issues).post(create_issue))
-        .route(&format!("{p}/issues/{{iid}}"), get(get_issue).put(update_issue))
-        .route(&format!("{p}/issues/{{iid}}/notes"), get(list_notes).post(create_note))
+        .route(
+            &format!("{p}/issues/{{iid}}"),
+            get(get_issue).put(update_issue),
+        )
+        .route(
+            &format!("{p}/issues/{{iid}}/notes"),
+            get(list_notes).post(create_note),
+        )
         .route(&format!("{p}/issues/{{iid}}/notes/{{id}}"), put(edit_note))
-        .route(&format!("{p}/issues/{{iid}}/resource_label_events"), get(label_events))
+        .route(
+            &format!("{p}/issues/{{iid}}/resource_label_events"),
+            get(label_events),
+        )
         .route(&format!("{p}/issues/{{iid}}/links"), post(links))
-        .route(&format!("{p}/issues/{{iid}}/related_merge_requests"), get(related_mrs))
+        .route(
+            &format!("{p}/issues/{{iid}}/related_merge_requests"),
+            get(related_mrs),
+        )
         .route(&format!("{p}/milestones"), get(milestones))
         .route(&format!("{p}/repository/files/{{f}}"), get(repo_file))
         .route(&format!("{p}/repository/compare"), get(compare))
-        .route(&format!("{p}/repository/branches/{{b}}"), get(branch).delete(branch))
+        .route(
+            &format!("{p}/repository/branches/{{b}}"),
+            get(branch).delete(branch),
+        )
         .route(&format!("{p}/uploads"), post(upload))
         .route(&format!("{p}/merge_requests"), get(list_mrs))
-        .route(&format!("{p}/merge_requests/{{iid}}"), get(get_mr).put(update_mr))
-        .layer(axum::middleware::from_fn_with_state(st.clone(), log_and_fail))
+        .route(
+            &format!("{p}/merge_requests/{{iid}}"),
+            get(get_mr).put(update_mr),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            st.clone(),
+            log_and_fail,
+        ))
         .with_state(st);
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -801,7 +920,10 @@ pub struct FakeLlm {
 
 impl FakeLlm {
     pub fn push_text(&self, content: &str) {
-        self.replies.lock().unwrap().push(json!({"content": content}));
+        self.replies
+            .lock()
+            .unwrap()
+            .push(json!({"content": content}));
     }
 
     pub fn push_tool(&self, name: &str, arguments: Value) {
@@ -812,7 +934,12 @@ impl FakeLlm {
     }
 
     pub fn last_request(&self) -> Value {
-        self.requests.lock().unwrap().last().cloned().unwrap_or(Value::Null)
+        self.requests
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or(Value::Null)
     }
 }
 
@@ -870,8 +997,10 @@ impl web_platform::notification::NotificationChannel for Notifications {
     async fn send(
         &self,
         alert: &web_platform::notification::AlertEvent,
-    ) -> Result<web_platform::notification::NotificationResult, web_platform::notification::NotificationError>
-    {
+    ) -> Result<
+        web_platform::notification::NotificationResult,
+        web_platform::notification::NotificationError,
+    > {
         self.0.lock().unwrap().push(alert.clone());
         Ok(web_platform::notification::NotificationResult {
             channel_id: "test".into(),
@@ -886,8 +1015,10 @@ impl web_platform::notification::NotificationChannel for Notifications {
         &self,
         _: &str,
         _: &str,
-    ) -> Result<web_platform::notification::NotificationResult, web_platform::notification::NotificationError>
-    {
+    ) -> Result<
+        web_platform::notification::NotificationResult,
+        web_platform::notification::NotificationError,
+    > {
         unreachable!()
     }
     async fn health_check(&self) -> bool {
@@ -1042,7 +1173,12 @@ impl ReqApp {
     }
 
     pub async fn user_id(&self, username: &str) -> i64 {
-        self.repo.find_by_username(username).await.unwrap().unwrap().id
+        self.repo
+            .find_by_username(username)
+            .await
+            .unwrap()
+            .unwrap()
+            .id
     }
 
     pub fn url(&self, p: &str) -> String {
@@ -1061,7 +1197,10 @@ impl ReqApp {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
-        let mut req = self.client.request(method, self.url(path)).bearer_auth(token);
+        let mut req = self
+            .client
+            .request(method, self.url(path))
+            .bearer_auth(token);
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -1072,16 +1211,20 @@ impl ReqApp {
     }
 
     pub async fn get(&self, path: &str) -> (StatusCode, Value) {
-        self.call_as(&self.token, reqwest::Method::GET, path, None).await
+        self.call_as(&self.token, reqwest::Method::GET, path, None)
+            .await
     }
     pub async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
-        self.call_as(&self.token, reqwest::Method::POST, path, Some(body)).await
+        self.call_as(&self.token, reqwest::Method::POST, path, Some(body))
+            .await
     }
     pub async fn put(&self, path: &str, body: Value) -> (StatusCode, Value) {
-        self.call_as(&self.token, reqwest::Method::PUT, path, Some(body)).await
+        self.call_as(&self.token, reqwest::Method::PUT, path, Some(body))
+            .await
     }
     pub async fn post_as(&self, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
-        self.call_as(token, reqwest::Method::POST, path, Some(body)).await
+        self.call_as(token, reqwest::Method::POST, path, Some(body))
+            .await
     }
     pub async fn get_as(&self, token: &str, path: &str) -> (StatusCode, Value) {
         self.call_as(token, reqwest::Method::GET, path, None).await
@@ -1123,12 +1266,16 @@ pub async fn login(client: &Client, addr: &str, username: &str, password: &str) 
         .json()
         .await
         .unwrap();
-    login["data"]["token"].as_str().unwrap_or_else(|| panic!("{login}")).to_string()
+    login["data"]["token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{login}"))
+        .to_string()
 }
 
 /// Intent description that passes the required-section check (design §4.4).
 pub const INTENT: &str = "## 背景\n理赔人员每天要打电话查询进度。\n\n## 证据\n客服记录：每天 40 通查询电话。\n\n## 目标\n门户上能看到理赔进度。\n\n## 验收标准\n- [ ] 门户详情页显示当前进度\n- [ ] 进度变化后 1 分钟内可见\n\n## 不做的事\n不做移动端。\n\n## 影响面（粗估）\n门户前端（架构文档 §5.2），不涉及对外接口。\n\n## 待 spec 确认的问题\n进度数据从哪个服务取。\n";
 
-pub const SPEC: &str = "<!-- symphony:spec -->\n# Spec\n\n## 架构影响\n- [ ] docs/architecture.md §5：新增进度模块\n";
+pub const SPEC: &str =
+    "<!-- symphony:spec -->\n# Spec\n\n## 架构影响\n- [ ] docs/architecture.md §5：新增进度模块\n";
 
 pub const TASKS: &str = "<!-- symphony:tasks -->\n## Task 清单\n1. 后端接口\n2. 前端展示\n";

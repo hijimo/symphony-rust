@@ -142,8 +142,10 @@ impl Ctx {
     }
 }
 
-fn locks() -> &'static DashMap<(i64, u64), Arc<tokio::sync::Mutex<()>>> {
-    static L: OnceLock<DashMap<(i64, u64), Arc<tokio::sync::Mutex<()>>>> = OnceLock::new();
+type Locks = DashMap<(i64, u64), Arc<tokio::sync::Mutex<()>>>;
+
+fn locks() -> &'static Locks {
+    static L: OnceLock<Locks> = OnceLock::new();
     L.get_or_init(DashMap::new)
 }
 

@@ -175,7 +175,11 @@ pub fn apply_requirement_settings(
     if !agent.is_empty() {
         out = insert_into_section(&out, "agent", &agent);
     }
-    if let Some(cmd) = settings.verify_command.as_deref().filter(|c| !c.trim().is_empty()) {
+    if let Some(cmd) = settings
+        .verify_command
+        .as_deref()
+        .filter(|c| !c.trim().is_empty())
+    {
         out = insert_front_matter(&out, &format!("verify:\n  command: {}", yaml_str(cmd)));
     }
     let mut gate = Vec::new();
@@ -504,7 +508,9 @@ mod tests {
             protected_paths: vec!["scripts/verify.sh".into(), "codecov.yml".into()],
             verify_command: Some("make verify \"all\"".into()),
             max_tool_runtime_ms: Some(7_200_000),
-            mcp_servers: vec![serde_json::json!({"name": "docs", "command": "docs-mcp", "args": [], "env": []})],
+            mcp_servers: vec![
+                serde_json::json!({"name": "docs", "command": "docs-mcp", "args": [], "env": []}),
+            ],
         };
         let out = apply_requirement_settings(&rendered, &settings);
         let fm = out

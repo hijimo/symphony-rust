@@ -9,7 +9,11 @@ use crate::error::WebPlatformError;
 use crate::services::runtime_state::RuntimeStateCache;
 
 /// Store records (newest first or any order); existing run ids are updated.
-pub fn upsert(pool: &DbPool, project_id: i64, records: &[Value]) -> Result<usize, WebPlatformError> {
+pub fn upsert(
+    pool: &DbPool,
+    project_id: i64,
+    records: &[Value],
+) -> Result<usize, WebPlatformError> {
     let c = pool.get()?;
     let mut n = 0;
     for r in records {
@@ -49,7 +53,12 @@ pub fn upsert(pool: &DbPool, project_id: i64, records: &[Value]) -> Result<usize
 }
 
 /// Run records of an issue, newest first.
-pub fn list(pool: &DbPool, project_id: i64, iid: u64, limit: usize) -> Result<Vec<Value>, WebPlatformError> {
+pub fn list(
+    pool: &DbPool,
+    project_id: i64,
+    iid: u64,
+    limit: usize,
+) -> Result<Vec<Value>, WebPlatformError> {
     let c = pool.get()?;
     let mut stmt = c.prepare(
         "SELECT record FROM run_records WHERE project_id = ?1 AND issue_iid = ?2
@@ -79,7 +88,13 @@ pub fn credit_total(pool: &DbPool, project_id: i64, iid: u64) -> Result<f64, Web
 
 /// Pull an issue's records from a running instance into the database.
 /// Failures are logged; the stored records stay as they are.
-pub async fn pull(cache: &RuntimeStateCache, pool: &DbPool, project_id: i64, port: u16, issue_id: &str) {
+pub async fn pull(
+    cache: &RuntimeStateCache,
+    pool: &DbPool,
+    project_id: i64,
+    port: u16,
+    issue_id: &str,
+) {
     match cache.fetch_runs(port, issue_id, 50).await {
         Ok(records) => {
             if let Err(e) = upsert(pool, project_id, &records) {
@@ -111,7 +126,10 @@ mod tests {
                         "started_at": "2026-11-13T07:00:00Z"});
         let r2 = json!({"run_id": "r2", "issue_id": "#5", "outcome": "finished", "credit_used": 2.0,
                         "started_at": "2026-11-13T08:00:00Z"});
-        assert_eq!(upsert(&pool, 1, &[r1.clone(), r2, json!({"run_id": ""})]).unwrap(), 2);
+        assert_eq!(
+            upsert(&pool, 1, &[r1.clone(), r2, json!({"run_id": ""})]).unwrap(),
+            2
+        );
         let mut r1b = r1;
         r1b["reason"] = json!("boom");
         upsert(&pool, 1, &[r1b]).unwrap();

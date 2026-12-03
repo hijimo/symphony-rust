@@ -31,7 +31,11 @@ pub fn evidence_section(s: &Signal) -> String {
         .filter(|d| !d.is_null())
         .map(|d| serde_json::to_string_pretty(d).unwrap_or_default())
         .unwrap_or_default();
-    let message = s.evidence.get("message").and_then(Value::as_str).unwrap_or("");
+    let message = s
+        .evidence
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let raw = format!(
         "title: {}\nseverity: {}\noccurrences: {}\nfirst seen: {} UTC\nlast seen: {} UTC\nresolved at source: {}\nlink: {}\nmessage:\n{}\ndetails:\n{}",
         s.title,

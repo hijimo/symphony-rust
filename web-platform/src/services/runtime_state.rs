@@ -223,7 +223,10 @@ impl RuntimeStateCache {
         let resp = self
             .client
             .get(&url)
-            .query(&[("issue", issue_id.to_string()), ("limit", limit.to_string())])
+            .query(&[
+                ("issue", issue_id.to_string()),
+                ("limit", limit.to_string()),
+            ])
             .send()
             .await
             .map_err(|e| e.to_string())?;
@@ -297,19 +300,20 @@ impl RuntimeStateCache {
             cm.remove_project(id);
         }
 
-        let ended = futures::future::join_all(targets.iter().map(|((id, inst), port)| async move {
-            self.refresh(*id, *inst, *port)
-                .await
-                .into_iter()
-                .map(|issue_id| FinishedRun {
-                    project_id: *id,
-                    instance: *inst,
-                    port: *port,
-                    issue_id,
-                })
-                .collect::<Vec<_>>()
-        }))
-        .await;
+        let ended =
+            futures::future::join_all(targets.iter().map(|((id, inst), port)| async move {
+                self.refresh(*id, *inst, *port)
+                    .await
+                    .into_iter()
+                    .map(|issue_id| FinishedRun {
+                        project_id: *id,
+                        instance: *inst,
+                        port: *port,
+                        issue_id,
+                    })
+                    .collect::<Vec<_>>()
+            }))
+            .await;
 
         let projects: HashSet<i64> = live.iter().map(|(p, _)| *p).collect();
         for id in projects {

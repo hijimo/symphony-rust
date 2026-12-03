@@ -437,7 +437,9 @@ pub async fn fast_track_by_label(
             .iter()
             .rev()
             .find(|e| e.action == LabelAction::Add && e.label.eq_ignore_ascii_case(label))
-            .is_some_and(|e| !agent_users.contains(&e.user) && records.may_approve(Gate::G3, &e.user))
+            .is_some_and(|e| {
+                !agent_users.contains(&e.user) && records.may_approve(Gate::G3, &e.user)
+            })
     }))
 }
 

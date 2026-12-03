@@ -205,7 +205,6 @@ async fn test_poll_with_lookup_resolves_names_once_and_falls_back() {
     assert_eq!(cm.get_project_status(5).unwrap().project_name, "project 5");
 }
 
-
 // ---------------------------------------------------------------------------
 // Requirement flow additions (harness refactor appendix D.3)
 // ---------------------------------------------------------------------------
@@ -304,7 +303,10 @@ async fn test_finished_runs_are_reported_once_and_records_fetched() {
     finish.store(true, Ordering::SeqCst);
     let done = cache.poll_once(&pm, &cm, |_| "p".into()).await;
     assert_eq!(done.len(), 1);
-    assert_eq!((done[0].project_id, done[0].issue_id.as_str(), done[0].port), (8, "5", port));
+    assert_eq!(
+        (done[0].project_id, done[0].issue_id.as_str(), done[0].port),
+        (8, "5", port)
+    );
     assert!(cache.poll_once(&pm, &cm, |_| "p".into()).await.is_empty());
 
     let runs = cache.fetch_runs(port, "5", 10).await.unwrap();

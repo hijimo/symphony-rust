@@ -58,7 +58,12 @@ pub fn authorize(
         .query_map(params![path.trim()], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     ids.into_iter()
-        .find(|id| eq_ct(token(&app.encryption_key, *id).as_bytes(), bearer.trim().as_bytes()))
+        .find(|id| {
+            eq_ct(
+                token(&app.encryption_key, *id).as_bytes(),
+                bearer.trim().as_bytes(),
+            )
+        })
         .ok_or(WebPlatformError::Unauthorized)
 }
 
@@ -142,7 +147,11 @@ pub async fn records(
     human_actions.truncate(20);
     Ok(ApprovalRecords {
         track: track.as_str().to_string(),
-        exempt: track.exempt().iter().map(|g| g.as_str().to_string()).collect(),
+        exempt: track
+            .exempt()
+            .iter()
+            .map(|g| g.as_str().to_string())
+            .collect(),
         gates,
         approvers,
         merge_confirmations,

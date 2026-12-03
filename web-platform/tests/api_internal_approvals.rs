@@ -27,7 +27,10 @@ fn approve(app: &ReqApp, iid: u64, gate: Gate, hash: &str) {
 }
 
 fn path(iid: u64) -> String {
-    format!("/internal/v1/approvals?project={}&iid={iid}", urlencoding::encode(PROJECT))
+    format!(
+        "/internal/v1/approvals?project={}&iid={iid}",
+        urlencoding::encode(PROJECT)
+    )
 }
 
 #[tokio::test]
@@ -35,11 +38,15 @@ async fn approvals_need_the_project_token() {
     let app = ReqApp::new().await;
     let (st, _) = app.internal(Method::GET, &path(5), None, None).await;
     assert_eq!(st, 401);
-    let (st, _) = app.internal(Method::GET, &path(5), Some("wrong"), None).await;
+    let (st, _) = app
+        .internal(Method::GET, &path(5), Some("wrong"), None)
+        .await;
     assert_eq!(st, 401);
     // Another project's token does not open this project.
     let other = token(&KEY, app.project_id + 1);
-    let (st, _) = app.internal(Method::GET, &path(5), Some(&other), None).await;
+    let (st, _) = app
+        .internal(Method::GET, &path(5), Some(&other), None)
+        .await;
     assert_eq!(st, 401);
     let (st, _) = app
         .internal(
@@ -51,7 +58,9 @@ async fn approvals_need_the_project_token() {
         .await;
     assert_eq!(st, 401);
     // JWTs are not internal tokens.
-    let (st, _) = app.internal(Method::GET, &path(5), Some(&app.token), None).await;
+    let (st, _) = app
+        .internal(Method::GET, &path(5), Some(&app.token), None)
+        .await;
     assert_eq!(st, 401);
 }
 
@@ -61,7 +70,9 @@ async fn approvals_list_valid_gates_approvers_and_confirmations() {
     let bearer = token(&KEY, app.project_id);
 
     // No records yet: full track, nothing approved.
-    let (st, v) = app.internal(Method::GET, &path(5), Some(&bearer), None).await;
+    let (st, v) = app
+        .internal(Method::GET, &path(5), Some(&bearer), None)
+        .await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["track"], "full");
     assert_eq!(v["exempt"], json!([]));
@@ -83,19 +94,32 @@ async fn approvals_list_valid_gates_approvers_and_confirmations() {
         .await;
     assert_eq!(st, 200);
 
-    let (_, v) = app.internal(Method::GET, &path(5), Some(&bearer), None).await;
+    let (_, v) = app
+        .internal(Method::GET, &path(5), Some(&bearer), None)
+        .await;
     let gates: Vec<(String, String)> = v["gates"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|g| (g["gate"].as_str().unwrap().into(), g["content_hash"].as_str().unwrap().into()))
+        .map(|g| {
+            (
+                g["gate"].as_str().unwrap().into(),
+                g["content_hash"].as_str().unwrap().into(),
+            )
+        })
         .collect();
     assert_eq!(
         gates,
-        vec![("G1".into(), "sha256:g1".into()), ("G2".into(), "sha256:g2".into())]
+        vec![
+            ("G1".into(), "sha256:g1".into()),
+            ("G2".into(), "sha256:g2".into())
+        ]
     );
     assert_eq!(v["gates"][0]["approved_by"], "admin");
-    assert!(v["gates"][0]["approved_at"].as_str().unwrap().ends_with('Z'));
+    assert!(v["gates"][0]["approved_at"]
+        .as_str()
+        .unwrap()
+        .ends_with('Z'));
     assert_eq!(v["approvers"], json!({"G3": ["bob"]}));
     assert_eq!(v["merge_confirmations"], json!(["abc123"]));
 }
@@ -116,7 +140,9 @@ async fn tracks_waive_gates() {
         },
     )
     .unwrap();
-    let (_, v) = app.internal(Method::GET, &path(7), Some(&bearer), None).await;
+    let (_, v) = app
+        .internal(Method::GET, &path(7), Some(&bearer), None)
+        .await;
     assert_eq!(v["track"], "plan");
     assert_eq!(v["exempt"], json!(["G1", "G2"]));
 
@@ -129,7 +155,9 @@ async fn tracks_waive_gates() {
             [app.project_id],
         )
         .unwrap();
-    let (_, v) = app.internal(Method::GET, &path(9), Some(&bearer), None).await;
+    let (_, v) = app
+        .internal(Method::GET, &path(9), Some(&bearer), None)
+        .await;
     assert_eq!(v["track"], "fast");
     assert_eq!(v["exempt"], json!(["G1", "G2", "G3"]));
 }
@@ -144,19 +172,34 @@ async fn invalidation_ends_the_gate_and_its_downstream() {
 
     let body = json!({"project": PROJECT, "iid": 5, "from_gate": "G2", "reason": "spec changed"});
     let (st, _) = app
-        .internal(Method::POST, "/internal/v1/approvals/invalidate", Some("bad"), Some(body.clone()))
+        .internal(
+            Method::POST,
+            "/internal/v1/approvals/invalidate",
+            Some("bad"),
+            Some(body.clone()),
+        )
         .await;
     assert_eq!(st, 401);
     let (st, v) = app
-        .internal(Method::POST, "/internal/v1/approvals/invalidate", Some(&bearer), Some(body))
+        .internal(
+            Method::POST,
+            "/internal/v1/approvals/invalidate",
+            Some(&bearer),
+            Some(body),
+        )
         .await;
     assert_eq!(st, 200, "{v}");
-    let (_, v) = app.internal(Method::GET, &path(5), Some(&bearer), None).await;
+    let (_, v) = app
+        .internal(Method::GET, &path(5), Some(&bearer), None)
+        .await;
     assert_eq!(v["gates"].as_array().unwrap().len(), 1);
     assert_eq!(v["gates"][0]["gate"], "G1");
     let events = store::events(&app.pool(), app.project_id, 5).unwrap();
     assert_eq!(events.last().unwrap().kind, "invalidated");
-    assert_eq!(events.last().unwrap().detail.as_deref(), Some("spec changed"));
+    assert_eq!(
+        events.last().unwrap().detail.as_deref(),
+        Some("spec changed")
+    );
 
     let (st, _) = app
         .internal(
@@ -168,7 +211,6 @@ async fn invalidation_ends_the_gate_and_its_downstream() {
         .await;
     assert_eq!(st, 400);
 }
-
 
 #[path = "common/mod.rs"]
 mod common;
@@ -218,10 +260,15 @@ async fn spawned_gitlab_worker_gets_the_internal_api() {
     let expected = format!("SYMPHONY_INTERNAL_TOKEN={}", token(&KEY, project_id));
     assert!(dump.lines().any(|l| l == expected), "{dump}");
     assert!(
-        dump.lines().any(|l| l.starts_with("SYMPHONY_WEB_URL=http://127.0.0.1:")),
+        dump.lines()
+            .any(|l| l.starts_with("SYMPHONY_WEB_URL=http://127.0.0.1:")),
         "{dump}"
     );
     let _ = app
-        .post(&format!("/api/projects/{project_id}/stop"), &json!({}), Some(&app.admin_token))
+        .post(
+            &format!("/api/projects/{project_id}/stop"),
+            &json!({}),
+            Some(&app.admin_token),
+        )
         .await;
 }

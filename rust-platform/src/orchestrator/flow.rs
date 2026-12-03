@@ -82,7 +82,12 @@ impl FlowContext {
     /// harness token, its account.
     pub fn agent_users(&self, token_user: &str) -> Vec<String> {
         let mut v = vec![token_user.to_string()];
-        if let Some(h) = self.settings.harness_user.as_ref().filter(|h| !h.is_empty()) {
+        if let Some(h) = self
+            .settings
+            .harness_user
+            .as_ref()
+            .filter(|h| !h.is_empty())
+        {
             if h != token_user {
                 v.push(h.clone());
             }
@@ -994,7 +999,10 @@ impl Orchestrator {
         // web-platform made the change with the same token (decision 45).
         if let Ok(records) = flow.approvals.records(&flow.project, iid).await {
             if records.human_action_since(since) {
-                tracing::info!(issue_id, "label change during the run was made by a person in Symphony");
+                tracing::info!(
+                    issue_id,
+                    "label change during the run was made by a person in Symphony"
+                );
                 return None;
             }
         }

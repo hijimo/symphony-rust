@@ -861,13 +861,10 @@ impl Orchestrator {
             if let Some(event_type) = &update.event_type {
                 match event_type.as_str() {
                     "terminal/create" => {
-                        entry.session.current_command = update
-                            .message
-                            .as_deref()
-                            .map(|m| {
-                                let env: Vec<(String, String)> = std::env::vars().collect();
-                                crate::agent::run_record::Redactor::from_env(&env).redact(m)
-                            });
+                        entry.session.current_command = update.message.as_deref().map(|m| {
+                            let env: Vec<(String, String)> = std::env::vars().collect();
+                            crate::agent::run_record::Redactor::from_env(&env).redact(m)
+                        });
                     }
                     "terminal/exit" | "turn_completion" => entry.session.current_command = None,
                     _ => {}
@@ -1552,7 +1549,10 @@ mod tests {
         );
         let row = running_row("1", &orch.state.running["1"]);
         let cmd = row.current_command.unwrap();
-        assert!(cmd.starts_with("curl") && !cmd.contains("glpat-abc123"), "{cmd}");
+        assert!(
+            cmd.starts_with("curl") && !cmd.contains("glpat-abc123"),
+            "{cmd}"
+        );
         orch.on_codex_update(
             "1",
             CodexEventUpdate {
@@ -1560,7 +1560,9 @@ mod tests {
                 ..CodexEventUpdate::default()
             },
         );
-        assert!(running_row("1", &orch.state.running["1"]).current_command.is_none());
+        assert!(running_row("1", &orch.state.running["1"])
+            .current_command
+            .is_none());
     }
 
     struct NoopTracker;

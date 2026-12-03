@@ -824,7 +824,11 @@ fn parse_mcp_servers(agent: &HashMap<String, YamlValue>) -> Vec<serde_json::Valu
     items
         .iter()
         .filter_map(|item| match serde_json::to_value(item) {
-            Ok(v) if v.get("name").and_then(|n| n.as_str()).is_some_and(|n| !n.is_empty()) => {
+            Ok(v)
+                if v.get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| !n.is_empty()) =>
+            {
                 Some(v)
             }
             _ => {
@@ -942,9 +946,12 @@ mod tests {
         let config = ServiceConfig::from_workflow(&workflow, Path::new("/tmp")).unwrap();
         assert_eq!(
             config.harness.mcp_servers,
-            vec![serde_json::json!({"name": "docs", "command": "docs-mcp", "args": ["--ro"], "env": []})]
+            vec![
+                serde_json::json!({"name": "docs", "command": "docs-mcp", "args": ["--ro"], "env": []})
+            ]
         );
-        let opts = crate::agent::acp_client::AcpOptions::new(&config.harness, Path::new("/w"), vec![]);
+        let opts =
+            crate::agent::acp_client::AcpOptions::new(&config.harness, Path::new("/w"), vec![]);
         assert_eq!(opts.mcp_servers, config.harness.mcp_servers);
     }
 

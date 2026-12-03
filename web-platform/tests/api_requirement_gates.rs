@@ -17,7 +17,10 @@ async fn approvals(app: &ReqApp, iid: u64) -> Value {
     let (st, v) = app
         .internal(
             Method::GET,
-            &format!("/internal/v1/approvals?project={}&iid={iid}", urlencoding::encode(PROJECT)),
+            &format!(
+                "/internal/v1/approvals?project={}&iid={iid}",
+                urlencoding::encode(PROJECT)
+            ),
             Some(&token(&KEY, app.project_id)),
             None,
         )
@@ -31,7 +34,12 @@ fn gate_hashes(v: &Value) -> Vec<(String, String)> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|g| (g["gate"].as_str().unwrap().into(), g["content_hash"].as_str().unwrap().into()))
+        .map(|g| {
+            (
+                g["gate"].as_str().unwrap().into(),
+                g["content_hash"].as_str().unwrap().into(),
+            )
+        })
         .collect()
 }
 
@@ -60,7 +68,9 @@ fn record(app: &ReqApp, iid: u64, gate: Gate, text: &str) {
 /// Parent issue in development with spec, Task list and two Tasks, all
 /// three gates approved.
 fn developing(app: &ReqApp, stage: &str) -> (u64, String, String) {
-    let iid = app.gitlab.add_issue("门户显示理赔进度", INTENT, &[stage, "track:full"]);
+    let iid = app
+        .gitlab
+        .add_issue("门户显示理赔进度", INTENT, &[stage, "track:full"]);
     app.gitlab.add_note(iid, TOKEN_USER, SPEC);
     app.gitlab.add_note(iid, TOKEN_USER, TASKS);
     let t1 = app.gitlab.add_task(iid, "后端接口", true);
@@ -68,7 +78,10 @@ fn developing(app: &ReqApp, stage: &str) -> (u64, String, String) {
     let _ = (t1, t2);
     record(app, iid, Gate::G1, INTENT);
     record(app, iid, Gate::G2, SPEC);
-    let g3 = format!("{}\n---\n#{t1} 后端接口\n#{t2} 前端展示", anchor::normalize(TASKS));
+    let g3 = format!(
+        "{}\n---\n#{t1} 后端接口\n#{t2} 前端展示",
+        anchor::normalize(TASKS)
+    );
     record(app, iid, Gate::G3, &g3);
     (iid, SPEC.to_string(), g3)
 }
@@ -76,7 +89,9 @@ fn developing(app: &ReqApp, stage: &str) -> (u64, String, String) {
 #[tokio::test]
 async fn g1_approval_records_the_hash_snapshots_the_content_and_moves_to_spec() {
     let app = ReqApp::new().await;
-    let iid = app.gitlab.add_issue("门户显示理赔进度", INTENT, &["doc:intent-review"]);
+    let iid = app
+        .gitlab
+        .add_issue("门户显示理赔进度", INTENT, &["doc:intent-review"]);
 
     let r = review(&app, iid).await;
     assert_eq!(r["stage"], "intent_review");
@@ -87,24 +102,37 @@ async fn g1_approval_records_the_hash_snapshots_the_content_and_moves_to_spec() 
 
     // Approving something other than what was reviewed is refused.
     let (st, v) = app
-        .post(&app.req(&format!("/{iid}/approve")), json!({"gate": "G1", "contentHash": "sha256:stale"}))
+        .post(
+            &app.req(&format!("/{iid}/approve")),
+            json!({"gate": "G1", "contentHash": "sha256:stale"}),
+        )
         .await;
     assert_eq!(st, 409, "{v}");
     // Wrong gate for the stage.
     let (st, _) = app
-        .post(&app.req(&format!("/{iid}/approve")), json!({"gate": "G2", "contentHash": r["contentHash"]}))
+        .post(
+            &app.req(&format!("/{iid}/approve")),
+            json!({"gate": "G2", "contentHash": r["contentHash"]}),
+        )
         .await;
     assert_eq!(st, 409);
 
     let (st, v) = app
-        .post(&app.req(&format!("/{iid}/approve")), json!({"gate": "G1", "contentHash": r["contentHash"]}))
+        .post(
+            &app.req(&format!("/{iid}/approve")),
+            json!({"gate": "G1", "contentHash": r["contentHash"]}),
+        )
         .await;
     assert_eq!(st, 200, "{v}");
     assert!(app.gitlab.has_label(iid, "doc:spec"));
     assert!(!app.gitlab.has_label(iid, "doc:intent-review"));
     let snap = app.gitlab.notes_with(iid, "<!-- symphony:approved gate=G1");
     assert_eq!(snap.len(), 1);
-    assert!(snap[0].contains("理赔人员每天要打电话查询进度"), "{}", snap[0]);
+    assert!(
+        snap[0].contains("理赔人员每天要打电话查询进度"),
+        "{}",
+        snap[0]
+    );
     assert!(snap[0].contains(&anchor::hash(INTENT)));
     assert_eq!(
         gate_hashes(&approvals(&app, iid).await),
@@ -113,16 +141,24 @@ async fn g1_approval_records_the_hash_snapshots_the_content_and_moves_to_spec() 
     let events = store::events(&app.pool(), app.project_id, iid).unwrap();
     assert_eq!(events.last().unwrap().kind, "approved");
     // Ticking acceptance criteria does not change what was approved.
-    assert_eq!(anchor::hash(&INTENT.replace("- [ ]", "- [x]")), anchor::hash(INTENT));
+    assert_eq!(
+        anchor::hash(&INTENT.replace("- [ ]", "- [x]")),
+        anchor::hash(INTENT)
+    );
 }
 
 #[tokio::test]
 async fn g1_approval_checks_the_template() {
     let app = ReqApp::new().await;
-    let iid = app.gitlab.add_issue("x", "## 背景\n只有背景\n", &["doc:intent-review"]);
+    let iid = app
+        .gitlab
+        .add_issue("x", "## 背景\n只有背景\n", &["doc:intent-review"]);
     let r = review(&app, iid).await;
     let (st, v) = app
-        .post(&app.req(&format!("/{iid}/approve")), json!({"gate": "G1", "contentHash": r["contentHash"]}))
+        .post(
+            &app.req(&format!("/{iid}/approve")),
+            json!({"gate": "G1", "contentHash": r["contentHash"]}),
+        )
         .await;
     assert_eq!(st, 400, "{v}");
     assert!(v["retMsg"].as_str().unwrap().contains("目标"), "{v}");
@@ -136,19 +172,28 @@ async fn listed_approvers_decide_their_gate() {
     let carol = app.member("carol", 30).await;
     let bob_id = app.user_id("bob").await;
     let (st, _) = app
-        .put(&format!("/api/projects/{}/gate-approvers", app.project_id), json!({"G2": [bob_id]}))
+        .put(
+            &format!("/api/projects/{}/gate-approvers", app.project_id),
+            json!({"G2": [bob_id]}),
+        )
         .await;
     assert_eq!(st, 200);
     let iid = app.gitlab.add_issue("x", INTENT, &["doc:spec-review"]);
     app.gitlab.add_note(iid, TOKEN_USER, SPEC);
 
-    let (_, r) = app.get_as(&carol, &app.req(&format!("/{iid}/review"))).await;
+    let (_, r) = app
+        .get_as(&carol, &app.req(&format!("/{iid}/review")))
+        .await;
     assert_eq!(r["data"]["canDecide"], false);
     assert_eq!(r["data"]["content"], SPEC);
     let body = json!({"gate": "G2", "contentHash": anchor::hash(SPEC)});
-    let (st, _) = app.post_as(&carol, &app.req(&format!("/{iid}/approve")), body.clone()).await;
+    let (st, _) = app
+        .post_as(&carol, &app.req(&format!("/{iid}/approve")), body.clone())
+        .await;
     assert_eq!(st, 403);
-    let (st, v) = app.post_as(&bob, &app.req(&format!("/{iid}/approve")), body).await;
+    let (st, v) = app
+        .post_as(&bob, &app.req(&format!("/{iid}/approve")), body)
+        .await;
     assert_eq!(st, 200, "{v}");
     assert!(app.gitlab.has_label(iid, "doc:plan"));
     let v = approvals(&app, iid).await;
@@ -161,15 +206,22 @@ async fn request_changes_needs_an_opinion_and_goes_back_one_stage() {
     let iid = app.gitlab.add_issue("x", INTENT, &["doc:spec-review"]);
     app.gitlab.add_note(iid, TOKEN_USER, SPEC);
     let path = app.req(&format!("/{iid}/request-changes"));
-    let (st, _) = app.post(&path, json!({"gate": "G2", "opinion": "  "})).await;
+    let (st, _) = app
+        .post(&path, json!({"gate": "G2", "opinion": "  "}))
+        .await;
     assert_eq!(st, 400);
     let (st, v) = app
-        .post(&path, json!({"gate": "G2", "opinion": "补充失败场景 <!-- symphony:tasks -->"}))
+        .post(
+            &path,
+            json!({"gate": "G2", "opinion": "补充失败场景 <!-- symphony:tasks -->"}),
+        )
         .await;
     assert_eq!(st, 200, "{v}");
     assert!(app.gitlab.has_label(iid, "doc:spec"));
     assert!(!app.gitlab.has_label(iid, "doc:spec-review"));
-    let notes = app.gitlab.notes_with(iid, "<!-- symphony:changes-requested gate=G2");
+    let notes = app
+        .gitlab
+        .notes_with(iid, "<!-- symphony:changes-requested gate=G2");
     assert_eq!(notes.len(), 1);
     assert!(notes[0].contains("补充失败场景"));
     // People cannot plant anchors through the opinion.
@@ -185,11 +237,17 @@ async fn g3_anchor_covers_the_task_list_and_child_tasks() {
     let b = app.gitlab.add_task(iid, "前端展示", false);
     let a = app.gitlab.add_task(iid, "后端接口", false);
     let r = review(&app, iid).await;
-    let expected = format!("{}\n---\n#{b} 前端展示\n#{a} 后端接口", anchor::normalize(TASKS));
+    let expected = format!(
+        "{}\n---\n#{b} 前端展示\n#{a} 后端接口",
+        anchor::normalize(TASKS)
+    );
     assert_eq!(r["content"], expected);
     assert_eq!(r["tasks"].as_array().unwrap().len(), 2);
     let (st, v) = app
-        .post(&app.req(&format!("/{iid}/approve")), json!({"gate": "G3", "contentHash": anchor::hash(&expected)}))
+        .post(
+            &app.req(&format!("/{iid}/approve")),
+            json!({"gate": "G3", "contentHash": anchor::hash(&expected)}),
+        )
         .await;
     assert_eq!(st, 200, "{v}");
     assert!(app.gitlab.has_label(iid, "Todo"));
@@ -199,9 +257,16 @@ async fn g3_anchor_covers_the_task_list_and_child_tasks() {
 async fn g1_rejection_cancels_the_requirement() {
     let app = ReqApp::new().await;
     let iid = app.gitlab.add_issue("x", INTENT, &["doc:intent-review"]);
-    let (st, _) = app.post(&app.req(&format!("/{iid}/reject")), json!({"reason": ""})).await;
+    let (st, _) = app
+        .post(&app.req(&format!("/{iid}/reject")), json!({"reason": ""}))
+        .await;
     assert_eq!(st, 400);
-    let (st, v) = app.post(&app.req(&format!("/{iid}/reject")), json!({"reason": "不属于本项目"})).await;
+    let (st, v) = app
+        .post(
+            &app.req(&format!("/{iid}/reject")),
+            json!({"reason": "不属于本项目"}),
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
     let i = app.gitlab.issue(iid);
     assert_eq!(i.state, "closed");
@@ -214,8 +279,13 @@ async fn g1_rejection_cancels_the_requirement() {
 async fn changed_content_is_accepted_gate_by_gate() {
     let app = ReqApp::new().await;
     let (iid, _, _) = developing(&app, "In Progress");
-    app.gitlab.relabel(iid, &["symphony/blocked"], &[], TOKEN_USER);
-    app.gitlab.add_note(iid, TOKEN_USER, "<!-- symphony:approval-blocked gates=G1 -->\nintent 变了");
+    app.gitlab
+        .relabel(iid, &["symphony/blocked"], &[], TOKEN_USER);
+    app.gitlab.add_note(
+        iid,
+        TOKEN_USER,
+        "<!-- symphony:approval-blocked gates=G1 -->\nintent 变了",
+    );
     let changed = INTENT.replace("不做移动端。", "不做移动端和小程序。");
     app.gitlab.set_description(iid, &changed);
 
@@ -228,46 +298,73 @@ async fn changed_content_is_accepted_gate_by_gate() {
     assert_eq!(changes[0]["approvedHash"], anchor::hash(INTENT));
 
     // Answers cannot lift an approval block.
-    let (st, _) = app.post(&app.req(&format!("/{iid}/answer")), json!({"answer": "继续"})).await;
+    let (st, _) = app
+        .post(
+            &app.req(&format!("/{iid}/answer")),
+            json!({"answer": "继续"}),
+        )
+        .await;
     assert_eq!(st, 409);
     // Every changed gate needs the hash that was reviewed.
     let path = app.req(&format!("/{iid}/accept-change"));
     let (st, _) = app.post(&path, json!({"hashes": {}})).await;
     assert_eq!(st, 409);
-    let (st, v) = app.post(&path, json!({"hashes": {"G1": anchor::hash(&changed)}})).await;
+    let (st, v) = app
+        .post(&path, json!({"hashes": {"G1": anchor::hash(&changed)}}))
+        .await;
     assert_eq!(st, 200, "{v}");
     assert!(!app.gitlab.has_label(iid, "symphony/blocked"));
     assert!(app.gitlab.has_label(iid, "In Progress"));
     let hashes = gate_hashes(&approvals(&app, iid).await);
     assert_eq!(hashes[0], ("G1".to_string(), anchor::hash(&changed)));
     assert_eq!(hashes.len(), 3);
-    assert_eq!(app.gitlab.notes_with(iid, "<!-- symphony:approved gate=G1").len(), 1);
+    assert_eq!(
+        app.gitlab
+            .notes_with(iid, "<!-- symphony:approved gate=G1")
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
 async fn send_back_to_plan_invalidates_g3_and_keeps_earlier_gates() {
     let app = ReqApp::new().await;
     let (iid, _, _) = developing(&app, "In Progress");
-    app.gitlab.relabel(iid, &["symphony/blocked"], &[], TOKEN_USER);
+    app.gitlab
+        .relabel(iid, &["symphony/blocked"], &[], TOKEN_USER);
     let path = app.req(&format!("/{iid}/send-back"));
-    let (st, _) = app.post(&path, json!({"to": "intent", "reason": "x"})).await;
+    let (st, _) = app
+        .post(&path, json!({"to": "intent", "reason": "x"}))
+        .await;
     assert_eq!(st, 400);
     let (st, _) = app.post(&path, json!({"to": "plan", "reason": ""})).await;
     assert_eq!(st, 400);
-    let (st, v) = app.post(&path, json!({"to": "plan", "reason": "Task 拆分有遗漏"})).await;
+    let (st, v) = app
+        .post(&path, json!({"to": "plan", "reason": "Task 拆分有遗漏"}))
+        .await;
     assert_eq!(st, 200, "{v}");
     assert!(app.gitlab.has_label(iid, "doc:plan"));
     assert!(!app.gitlab.has_label(iid, "In Progress"));
     assert!(!app.gitlab.has_label(iid, "symphony/blocked"));
-    let gates: Vec<String> = gate_hashes(&approvals(&app, iid).await).into_iter().map(|g| g.0).collect();
+    let gates: Vec<String> = gate_hashes(&approvals(&app, iid).await)
+        .into_iter()
+        .map(|g| g.0)
+        .collect();
     assert_eq!(gates, vec!["G1", "G2"]);
-    assert_eq!(app.gitlab.notes_with(iid, "<!-- symphony:sent-back to=plan").len(), 1);
+    assert_eq!(
+        app.gitlab
+            .notes_with(iid, "<!-- symphony:sent-back to=plan")
+            .len(),
+        1
+    );
     // rust-platform sees that a person made the change (post-run check).
     let v = approvals(&app, iid).await;
     assert_eq!(v["human_actions"][0]["kind"], "sent_back");
 
     // Only from development.
-    let (st, _) = app.post(&path, json!({"to": "spec", "reason": "again"})).await;
+    let (st, _) = app
+        .post(&path, json!({"to": "spec", "reason": "again"}))
+        .await;
     assert_eq!(st, 409);
 }
 
@@ -280,12 +377,25 @@ async fn cancel_closes_task_mrs_and_tasks_and_keeps_the_integration_branch() {
         TOKEN_USER,
         "<!-- symphony:workpad -->\n<!-- symphony:integration branch=integration/1-progress -->",
     );
-    app.gitlab.branches.lock().unwrap().insert("integration/1-progress".into());
+    app.gitlab
+        .branches
+        .lock()
+        .unwrap()
+        .insert("integration/1-progress".into());
     let open_task = app.gitlab.add_task(iid, "补充测试", false);
-    let task_mr = app.gitlab.add_mr("Task 前端", "task/3-ui", "integration/1-progress", &[]);
-    let final_mr = app.gitlab.add_mr("门户显示进度", "integration/1-progress", "main", &[iid]);
+    let task_mr = app
+        .gitlab
+        .add_mr("Task 前端", "task/3-ui", "integration/1-progress", &[]);
+    let final_mr = app
+        .gitlab
+        .add_mr("门户显示进度", "integration/1-progress", "main", &[iid]);
 
-    let (st, v) = app.post(&app.req(&format!("/{iid}/cancel")), json!({"reason": "需求取消"})).await;
+    let (st, v) = app
+        .post(
+            &app.req(&format!("/{iid}/cancel")),
+            json!({"reason": "需求取消"}),
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(app.gitlab.mr(task_mr).state, "closed");
     assert_eq!(app.gitlab.mr(final_mr).state, "closed");
@@ -295,21 +405,38 @@ async fn cancel_closes_task_mrs_and_tasks_and_keeps_the_integration_branch() {
     assert!(!app.gitlab.has_label(iid, "In Progress"));
     let note = app.gitlab.notes_with(iid, "<!-- symphony:cancelled -->");
     assert!(note[0].contains("integration/1-progress"), "{}", note[0]);
-    assert!(app.gitlab.branches.lock().unwrap().contains("integration/1-progress"));
+    assert!(app
+        .gitlab
+        .branches
+        .lock()
+        .unwrap()
+        .contains("integration/1-progress"));
 
     // Deleting the branch is a separate confirmation.
     let (st, v) = app
-        .call_as(&app.token, Method::DELETE, &app.req(&format!("/{iid}/integration-branch")), None)
+        .call_as(
+            &app.token,
+            Method::DELETE,
+            &app.req(&format!("/{iid}/integration-branch")),
+            None,
+        )
         .await;
     assert_eq!(st, 200, "{v}");
-    assert!(!app.gitlab.branches.lock().unwrap().contains("integration/1-progress"));
+    assert!(!app
+        .gitlab
+        .branches
+        .lock()
+        .unwrap()
+        .contains("integration/1-progress"));
 }
 
 #[tokio::test]
 async fn merge_review_is_confirmed_by_a_maintainer_per_head() {
     let app = ReqApp::new().await;
     let (iid, _, _) = developing(&app, "Merge Review");
-    let mr = app.gitlab.add_mr("门户显示进度", "integration/1-progress", "main", &[iid]);
+    let mr = app
+        .gitlab
+        .add_mr("门户显示进度", "integration/1-progress", "main", &[iid]);
     let head = app.gitlab.mr(mr).sha;
     let dev = app.member("dave", 30).await;
     let path = app.req(&format!("/{iid}/merge-confirm"));
@@ -323,7 +450,10 @@ async fn merge_review_is_confirmed_by_a_maintainer_per_head() {
     assert_eq!(st, 200, "{v}");
     assert!(app.gitlab.has_label(iid, "Merging"));
     assert!(!app.gitlab.has_label(iid, "Merge Review"));
-    assert_eq!(approvals(&app, iid).await["merge_confirmations"], json!([head]));
+    assert_eq!(
+        approvals(&app, iid).await["merge_confirmations"],
+        json!([head])
+    );
 }
 
 #[tokio::test]
@@ -331,7 +461,10 @@ async fn merge_review_can_be_sent_back_to_development() {
     let app = ReqApp::new().await;
     let (iid, _, _) = developing(&app, "Merge Review");
     let (st, v) = app
-        .post(&app.req(&format!("/{iid}/merge-send-back")), json!({"reason": "AGENTS.md 改动不对"}))
+        .post(
+            &app.req(&format!("/{iid}/merge-send-back")),
+            json!({"reason": "AGENTS.md 改动不对"}),
+        )
         .await;
     assert_eq!(st, 200, "{v}");
     assert!(app.gitlab.has_label(iid, "In Progress"));
@@ -342,20 +475,37 @@ async fn merge_review_can_be_sent_back_to_development() {
 async fn retry_clears_failed_and_answers_lift_blocked() {
     let app = ReqApp::new().await;
     let (iid, _, _) = developing(&app, "In Progress");
-    app.gitlab.relabel(iid, &["symphony/failed"], &[], TOKEN_USER);
-    let (st, v) = app.post(&app.req(&format!("/{iid}/retry")), json!({})).await;
+    app.gitlab
+        .relabel(iid, &["symphony/failed"], &[], TOKEN_USER);
+    let (st, v) = app
+        .post(&app.req(&format!("/{iid}/retry")), json!({}))
+        .await;
     assert_eq!(st, 200, "{v}");
     assert!(!app.gitlab.has_label(iid, "symphony/failed"));
-    let (st, _) = app.post(&app.req(&format!("/{iid}/retry")), json!({})).await;
+    let (st, _) = app
+        .post(&app.req(&format!("/{iid}/retry")), json!({}))
+        .await;
     assert_eq!(st, 409);
 
-    app.gitlab.relabel(iid, &["symphony/blocked"], &[], TOKEN_USER);
-    app.gitlab.add_note(iid, TOKEN_USER, "需要确认：进度数据从哪个服务取？");
+    app.gitlab
+        .relabel(iid, &["symphony/blocked"], &[], TOKEN_USER);
+    app.gitlab
+        .add_note(iid, TOKEN_USER, "需要确认：进度数据从哪个服务取？");
     let carol = app.member("carol", 30).await;
-    let (st, _) = app.post_as(&carol, &app.req(&format!("/{iid}/answer")), json!({"answer": " "})).await;
+    let (st, _) = app
+        .post_as(
+            &carol,
+            &app.req(&format!("/{iid}/answer")),
+            json!({"answer": " "}),
+        )
+        .await;
     assert_eq!(st, 400);
     let (st, v) = app
-        .post_as(&carol, &app.req(&format!("/{iid}/answer")), json!({"answer": "从 claims 服务取"}))
+        .post_as(
+            &carol,
+            &app.req(&format!("/{iid}/answer")),
+            json!({"answer": "从 claims 服务取"}),
+        )
         .await;
     assert_eq!(st, 200, "{v}");
     assert!(!app.gitlab.has_label(iid, "symphony/blocked"));
@@ -369,7 +519,10 @@ async fn requirements_are_gitlab_only_and_member_only() {
     let iid = app.gitlab.add_issue("x", INTENT, &["doc:intent-review"]);
     let hash = web_platform::auth::password::hash_password("pw123456").unwrap();
     use web_platform::repository::UserRepository;
-    app.repo.create_user("eve", &hash, None, "user").await.unwrap();
+    app.repo
+        .create_user("eve", &hash, None, "user")
+        .await
+        .unwrap();
     let eve = req_support::login(&app.client, &app.addr, "eve", "pw123456").await;
     let (st, _) = app.get_as(&eve, &app.req(&format!("/{iid}/review"))).await;
     assert_eq!(st, 403);

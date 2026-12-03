@@ -65,8 +65,11 @@ pub struct Architecture {
     pub text: String,
 }
 
-fn arch_cache() -> &'static DashMap<(String, String), (String, Vec<String>)> {
-    static C: OnceLock<DashMap<(String, String), (String, Vec<String>)>> = OnceLock::new();
+/// (project URL, blob id) -> (document text, included files).
+type ArchCache = DashMap<(String, String), (String, Vec<String>)>;
+
+fn arch_cache() -> &'static ArchCache {
+    static C: OnceLock<ArchCache> = OnceLock::new();
     C.get_or_init(DashMap::new)
 }
 
@@ -273,7 +276,11 @@ pub async fn similar(ctx: &Ctx, query: &str, exclude: Option<u64>) -> Result<Vec
             })
         })
         .collect();
-    out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     out.truncate(SIMILAR_LIMIT);
     Ok(out)
 }
@@ -289,7 +296,9 @@ fn similar_lines(list: &[Similar]) -> String {
                 s.iid,
                 s.title,
                 s.state,
-                s.stage.map(|st| format!("，{}", st.label())).unwrap_or_default(),
+                s.stage
+                    .map(|st| format!("，{}", st.label()))
+                    .unwrap_or_default(),
                 s.score * 100.0
             )
         })
@@ -307,7 +316,10 @@ fn milestone_lines(list: &[Milestone]) -> String {
                 "- id={} {}{}",
                 m.id,
                 m.title,
-                m.due_date.as_ref().map(|d| format!("（截止 {d}）")).unwrap_or_default()
+                m.due_date
+                    .as_ref()
+                    .map(|d| format!("（截止 {d}）"))
+                    .unwrap_or_default()
             )
         })
         .collect::<Vec<_>>()
@@ -433,7 +445,15 @@ async fn run_tool(ctx: &Ctx, name: &str, arguments: &str, draft: &mut Draft) -> 
                     "搜索结果",
                     &list
                         .iter()
-                        .map(|i| format!("#{} [{}] {}（{}）", i.iid, i.state, i.title, i.labels.join(", ")))
+                        .map(|i| {
+                            format!(
+                                "#{} [{}] {}（{}）",
+                                i.iid,
+                                i.state,
+                                i.title,
+                                i.labels.join(", ")
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join("\n"),
                 ),
@@ -445,7 +465,10 @@ async fn run_tool(ctx: &Ctx, name: &str, arguments: &str, draft: &mut Draft) -> 
                 return "只能读取本项目仓库中的相对路径（不能包含 `..`、不能以 `/` 开头）".into();
             };
             match ctx.gl.file(&path, &ctx.project.default_branch).await {
-                Ok(Some(f)) => data_block(&format!("文件 {path} 的内容"), &clip(&f.content, MAX_FILE_CHARS)),
+                Ok(Some(f)) => data_block(
+                    &format!("文件 {path} 的内容"),
+                    &clip(&f.content, MAX_FILE_CHARS),
+                ),
                 Ok(None) => format!("文件 {path} 不存在"),
                 Err(e) => format!("读取失败：{e}"),
             }
@@ -510,7 +533,12 @@ pub async fn chat(ctx: &Ctx, req: ChatRequest) -> Result<ChatResponse> {
     let arch = architecture(ctx).await?;
     let milestones = ctx.gl.milestones().await?;
     let mut draft = req.draft;
-    let similar = similar(ctx, &similarity_query(&draft.title, &draft.description), req.iid).await?;
+    let similar = similar(
+        ctx,
+        &similarity_query(&draft.title, &draft.description),
+        req.iid,
+    )
+    .await?;
     let dir = org_dir(ctx).await;
 
     let mut context = vec![
@@ -529,7 +557,12 @@ pub async fn chat(ctx: &Ctx, req: ChatRequest) -> Result<ChatResponse> {
         data_block("相似 issue（Symphony 检索）", &similar_lines(&similar)),
         data_block(
             "当前草稿",
-            &format!("类型：{}\n标题：{}\n\n{}", draft.kind.as_str(), draft.title, draft.description),
+            &format!(
+                "类型：{}\n标题：{}\n\n{}",
+                draft.kind.as_str(),
+                draft.title,
+                draft.description
+            ),
         ),
     ];
     if let Some(iid) = req.iid {
@@ -544,7 +577,11 @@ pub async fn chat(ctx: &Ctx, req: ChatRequest) -> Result<ChatResponse> {
     ];
     let start = req.messages.len().saturating_sub(MAX_MESSAGES);
     for m in &req.messages[start..] {
-        let role = if m.role == "assistant" { "assistant" } else { "user" };
+        let role = if m.role == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
         messages.push(json!({"role": role,
             "content": AiService::sanitize_input(&clip(&m.content, MAX_MESSAGE_CHARS))}));
     }
@@ -591,7 +628,12 @@ const ADMISSION_PROMPT: &str = "你是需求准入检查助手。根据下面的
 /// content is outside every anchor and may be regenerated at any time.
 pub async fn admission(ctx: &Ctx, iid: u64) -> Result<String> {
     let issue = ctx.gl.issue(iid).await?;
-    let similar = similar(ctx, &similarity_query(&issue.title, &issue.description), Some(iid)).await?;
+    let similar = similar(
+        ctx,
+        &similarity_query(&issue.title, &issue.description),
+        Some(iid),
+    )
+    .await?;
     let milestones = ctx.gl.milestones().await?;
     let arch = architecture(ctx).await?;
     let judgement = match ctx.app.ai_service.clone() {
@@ -599,7 +641,10 @@ pub async fn admission(ctx: &Ctx, iid: u64) -> Result<String> {
         Some(ai) => {
             let proxy = load_effective_proxy_config(&ctx.app.repo, &ctx.app.encryption_key).await?;
             let input = [
-                data_block("intent", &format!("标题：{}\n\n{}", issue.title, issue.description)),
+                data_block(
+                    "intent",
+                    &format!("标题：{}\n\n{}", issue.title, issue.description),
+                ),
                 if arch.present {
                     data_block("架构文档", &arch.text)
                 } else {
@@ -619,10 +664,9 @@ pub async fn admission(ctx: &Ctx, iid: u64) -> Result<String> {
             }
         }
     };
-    let milestone = issue
-        .milestone
-        .as_ref()
-        .map_or("未选择".to_string(), |m| format!("{}（{}）", m.title, m.state));
+    let milestone = issue.milestone.as_ref().map_or("未选择".to_string(), |m| {
+        format!("{}（{}）", m.title, m.state)
+    });
     let body = format!(
         "{ADMISSION_MARKER}\n## 准入检查（Symphony 生成，{}）\n\n### 相似 issue（检索结果）\n{}\n\n### 里程碑\n{}\n\n{}",
         Utc::now().format("%Y-%m-%d %H:%M UTC"),
@@ -682,7 +726,9 @@ fn default_track() -> Track {
 fn check_content(kind: Kind, title: &str, description: &str) -> Result<String> {
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 255 {
-        return Err(WebPlatformError::BadRequest("标题不能为空，且不超过 255 个字符".into()));
+        return Err(WebPlatformError::BadRequest(
+            "标题不能为空，且不超过 255 个字符".into(),
+        ));
     }
     let mut problems = template::check(kind, description);
     if let Some(s) = crate::sdlc::content::find_secret(title, &[]) {
@@ -714,11 +760,18 @@ pub async fn submit(ctx: &Ctx, req: SubmitRequest) -> Result<Value> {
     if let Some(m) = req.milestone_id {
         // Milestones are checked again at submit time (§4.2).
         if !ctx.gl.milestones().await?.iter().any(|x| x.id == m) {
-            return Err(WebPlatformError::BadRequest("选择的里程碑已关闭或不存在".into()));
+            return Err(WebPlatformError::BadRequest(
+                "选择的里程碑已关闭或不存在".into(),
+            ));
         }
     }
     let mut assignee_ids = Vec::new();
-    if let Some(name) = req.assignee.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(name) = req
+        .assignee
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let id = ctx
             .gl
             .user_id(name)
@@ -753,7 +806,15 @@ pub async fn submit(ctx: &Ctx, req: SubmitRequest) -> Result<Value> {
             signal_id: None,
         },
     )?;
-    store::add_event(&ctx.pool(), ctx.project.id, iid, "submitted", None, Some(ctx.actor.user_id), Some(req.track.as_str()))?;
+    store::add_event(
+        &ctx.pool(),
+        ctx.project.id,
+        iid,
+        "submitted",
+        None,
+        Some(ctx.actor.user_id),
+        Some(req.track.as_str()),
+    )?;
     for dep in req.depends_on.iter().filter(|d| **d != iid) {
         if let Err(e) = ctx.gl.link_blocked_by(iid, *dep).await {
             tracing::warn!(iid, dep, error = %e, "dependency link not created");
@@ -779,7 +840,9 @@ pub async fn resubmit(ctx: &Ctx, iid: u64, req: ResubmitRequest) -> Result<Value
     let _g = super::context::lock(ctx.project.id, iid).await;
     let issue = ctx.gl.issue(iid).await?;
     if issue.closed() || Stage::from_labels(&issue.labels) != Some(Stage::Intent) {
-        return Err(WebPlatformError::Conflict("只有 Intent 状态的需求可以重新提交".into()));
+        return Err(WebPlatformError::Conflict(
+            "只有 Intent 状态的需求可以重新提交".into(),
+        ));
     }
     let kind = req.kind.unwrap_or_else(|| gates::kind_of(&issue));
     let title = check_content(kind, &req.title, &req.description)?;
@@ -792,12 +855,23 @@ pub async fn resubmit(ctx: &Ctx, iid: u64, req: ResubmitRequest) -> Result<Value
             .edit_labels(
                 iid,
                 &[kind.label().to_string()],
-                &[super::LABEL_FEATURE.to_string(), super::LABEL_BUG.to_string()],
+                &[
+                    super::LABEL_FEATURE.to_string(),
+                    super::LABEL_BUG.to_string(),
+                ],
             )
             .await?;
     }
     ctx.gl.set_stage(iid, Stage::IntentReview, &[]).await?;
-    store::add_event(&ctx.pool(), ctx.project.id, iid, "resubmitted", Some(Gate::G1), Some(ctx.actor.user_id), None)?;
+    store::add_event(
+        &ctx.pool(),
+        ctx.project.id,
+        iid,
+        "resubmitted",
+        Some(Gate::G1),
+        Some(ctx.actor.user_id),
+        None,
+    )?;
     if let Err(e) = admission(ctx, iid).await {
         tracing::warn!(iid, error = %e, "admission check not refreshed");
     }
@@ -817,7 +891,11 @@ pub async fn upload(ctx: &Ctx, filename: &str, bytes: Vec<u8>) -> Result<Value> 
         .filter(|c| !c.is_control())
         .take(100)
         .collect();
-    let name = if name.trim().is_empty() { "file".to_string() } else { name };
+    let name = if name.trim().is_empty() {
+        "file".to_string()
+    } else {
+        name
+    };
     let up = ctx.gl.upload(&name, bytes).await?;
     Ok(json!({"markdown": up.markdown, "url": up.url, "filename": name}))
 }
@@ -829,8 +907,14 @@ mod tests {
     #[test]
     fn section5_links_resolve_inside_the_repository() {
         let doc = "## 1. 目标\n[x](skip.md)\n## 5. 构建块\n- [门户](portal.md) [api](./api/README.md#a)\n- [外部](https://e.com/a.md) [逃逸](../../x.md) [根](/abs.md)\n## 8. 横切\n[y](later.md)";
-        assert_eq!(section5_links(doc), vec!["docs/portal.md", "docs/api/README.md"]);
-        assert_eq!(resolve("docs", "../README.md").as_deref(), Some("README.md"));
+        assert_eq!(
+            section5_links(doc),
+            vec!["docs/portal.md", "docs/api/README.md"]
+        );
+        assert_eq!(
+            resolve("docs", "../README.md").as_deref(),
+            Some("README.md")
+        );
         assert_eq!(resolve("docs", "../../x.md"), None);
     }
 

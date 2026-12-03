@@ -799,8 +799,10 @@ async fn a_send_back_recorded_by_web_platform_during_a_run_is_kept() {
             api.edit_labels(76, &["doc:plan"], &["In Progress"]);
         }),
     );
-    h.until("run finished", |h| h.script.outcomes.lock().unwrap().len() == 1)
-        .await;
+    h.until("run finished", |h| {
+        h.script.outcomes.lock().unwrap().len() == 1
+    })
+    .await;
     h.idle().await;
     assert!(has(&api.labels(76), "doc:plan"), "{:?}", api.labels(76));
     assert_eq!(h.store.load("76").failures(stage::StageGroup::Dev), 0);
@@ -1604,7 +1606,6 @@ async fn discarded_changes_of_a_read_only_run_are_reported_on_the_issue() {
     assert_eq!(h.store.load("95").failures(stage::StageGroup::Spec), 0);
 }
 
-
 // ---------------------------------------------------------------------------
 // Harness token (design §6.1): the harness acts as its own account
 // ---------------------------------------------------------------------------
@@ -1624,7 +1625,9 @@ async fn the_harness_account_s_illegal_label_change_is_rolled_back() {
     h.script.push(
         90,
         Step::ends(RunOutcome::Finished).after(|api| {
-            api.act_as("kiro-bot", |api| api.edit_labels(90, &["Todo"], &["doc:spec"]));
+            api.act_as("kiro-bot", |api| {
+                api.edit_labels(90, &["Todo"], &["doc:spec"])
+            });
         }),
     );
     h.until("rolled back", |h| {

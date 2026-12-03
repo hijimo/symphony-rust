@@ -698,7 +698,10 @@ impl AiService {
                     .iter()
                     .map(|c| ToolCall {
                         id: c["id"].as_str().unwrap_or_default().to_string(),
-                        name: c["function"]["name"].as_str().unwrap_or_default().to_string(),
+                        name: c["function"]["name"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
                         arguments: match &c["function"]["arguments"] {
                             serde_json::Value::String(s) => s.clone(),
                             other => other.to_string(),

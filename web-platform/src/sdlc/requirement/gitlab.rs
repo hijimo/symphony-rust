@@ -196,7 +196,12 @@ fn issue_of(v: &Value) -> Issue {
         state: str_of(&v["state"]),
         labels: v["labels"]
             .as_array()
-            .map(|a| a.iter().filter_map(|l| l.as_str()).map(str::to_string).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|l| l.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
             .unwrap_or_default(),
         web_url: str_of(&v["web_url"]),
         author: str_of(&v["author"]["username"]),
@@ -258,12 +263,7 @@ async fn error_of(method: &Method, path: &str, resp: Response) -> WebPlatformErr
 }
 
 impl ProjectGitLab {
-    pub fn new(
-        host: &str,
-        token: &str,
-        project: &str,
-        http: Client,
-    ) -> Self {
+    pub fn new(host: &str, token: &str, project: &str, http: Client) -> Self {
         Self {
             http,
             host: host.trim_end_matches('/').to_string(),
@@ -336,10 +336,9 @@ impl ProjectGitLab {
         if let Some(b) = body {
             req = req.json(&b);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| WebPlatformError::ExternalService(format!("GitLab {method} {path}：{e}")))?;
+        let resp = req.send().await.map_err(|e| {
+            WebPlatformError::ExternalService(format!("GitLab {method} {path}：{e}"))
+        })?;
         if resp.status().is_success() {
             Ok(resp)
         } else {
@@ -360,7 +359,11 @@ impl ProjectGitLab {
             .map_err(|e| WebPlatformError::ExternalService(format!("GitLab {method} {path}：{e}")))
     }
 
-    async fn pages(&self, path: &str, query: &[(&str, String)]) -> Result<Vec<Value>, WebPlatformError> {
+    async fn pages(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Vec<Value>, WebPlatformError> {
         let mut out = Vec::new();
         for page in 1..=MAX_PAGES {
             let mut q: Vec<(&str, String)> = query.to_vec();
@@ -385,7 +388,12 @@ impl ProjectGitLab {
 
     pub async fn user_id(&self, username: &str) -> Result<Option<u64>, WebPlatformError> {
         let v = self
-            .json(Method::GET, "/users", &[("username", username.to_string())], None)
+            .json(
+                Method::GET,
+                "/users",
+                &[("username", username.to_string())],
+                None,
+            )
             .await?;
         Ok(v.as_array()
             .and_then(|a| a.first())
@@ -409,7 +417,12 @@ impl ProjectGitLab {
 
     pub async fn issue(&self, iid: u64) -> Result<Issue, WebPlatformError> {
         let v = self
-            .json(Method::GET, &self.project_api(&format!("/issues/{iid}")), &[], None)
+            .json(
+                Method::GET,
+                &self.project_api(&format!("/issues/{iid}")),
+                &[],
+                None,
+            )
             .await?;
         Ok(issue_of(&v))
     }
@@ -433,7 +446,11 @@ impl ProjectGitLab {
     }
 
     /// Replace the description.
-    pub async fn set_description(&self, iid: u64, description: &str) -> Result<(), WebPlatformError> {
+    pub async fn set_description(
+        &self,
+        iid: u64,
+        description: &str,
+    ) -> Result<(), WebPlatformError> {
         self.send(
             Method::PUT,
             &self.project_api(&format!("/issues/{iid}")),
@@ -461,7 +478,11 @@ impl ProjectGitLab {
         .map(|_| ())
     }
 
-    pub async fn set_milestone(&self, iid: u64, milestone_id: Option<u64>) -> Result<(), WebPlatformError> {
+    pub async fn set_milestone(
+        &self,
+        iid: u64,
+        milestone_id: Option<u64>,
+    ) -> Result<(), WebPlatformError> {
         self.send(
             Method::PUT,
             &self.project_api(&format!("/issues/{iid}")),
@@ -488,7 +509,11 @@ impl ProjectGitLab {
             body["add_labels"] = json!(add.join(","));
         }
         if !remove.is_empty() {
-            body["remove_labels"] = json!(remove.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","));
+            body["remove_labels"] = json!(remove
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(","));
         }
         self.send(
             Method::PUT,
@@ -512,7 +537,8 @@ impl ProjectGitLab {
             .filter(|l| l != stage.label())
             .collect();
         remove.extend(also_remove.iter().map(|s| s.to_string()));
-        self.edit_labels(iid, &[stage.label().to_string()], &remove).await
+        self.edit_labels(iid, &[stage.label().to_string()], &remove)
+            .await
     }
 
     pub async fn close_issue(&self, iid: u64) -> Result<(), WebPlatformError> {
@@ -547,7 +573,9 @@ impl ProjectGitLab {
         let v = self
             .json(Method::GET, &self.project_api("/issues"), &query, None)
             .await?;
-        Ok(v.as_array().map(|a| a.iter().map(issue_of).collect()).unwrap_or_default())
+        Ok(v.as_array()
+            .map(|a| a.iter().map(issue_of).collect())
+            .unwrap_or_default())
     }
 
     /// All notes, oldest first.
@@ -575,7 +603,12 @@ impl ProjectGitLab {
         Ok(note_of(&v))
     }
 
-    pub async fn edit_note(&self, iid: u64, note_id: u64, body: &str) -> Result<(), WebPlatformError> {
+    pub async fn edit_note(
+        &self,
+        iid: u64,
+        note_id: u64,
+        body: &str,
+    ) -> Result<(), WebPlatformError> {
         self.send(
             Method::PUT,
             &self.project_api(&format!("/issues/{iid}/notes/{note_id}")),
@@ -607,7 +640,11 @@ impl ProjectGitLab {
     }
 
     /// When `label` was last added.
-    pub async fn label_added_at(&self, iid: u64, label: &str) -> Result<Option<DateTime<Utc>>, WebPlatformError> {
+    pub async fn label_added_at(
+        &self,
+        iid: u64,
+        label: &str,
+    ) -> Result<Option<DateTime<Utc>>, WebPlatformError> {
         Ok(self
             .label_events(iid)
             .await?
@@ -642,7 +679,11 @@ impl ProjectGitLab {
         if body.get("errors").is_some_and(|e| !e.is_null()) {
             return Err(WebPlatformError::ExternalService(format!(
                 "GitLab GraphQL：{}",
-                body["errors"].to_string().chars().take(BODY_LIMIT).collect::<String>()
+                body["errors"]
+                    .to_string()
+                    .chars()
+                    .take(BODY_LIMIT)
+                    .collect::<String>()
             )));
         }
         let mut tasks = Vec::new();
@@ -652,7 +693,11 @@ impl ProjectGitLab {
             .unwrap_or_default();
         for item in items {
             for widget in item["widgets"].as_array().cloned().unwrap_or_default() {
-                for child in widget["children"]["nodes"].as_array().cloned().unwrap_or_default() {
+                for child in widget["children"]["nodes"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                {
                     let Some(iid) = child["iid"].as_str().and_then(|s| s.parse().ok()) else {
                         continue;
                     };
@@ -695,13 +740,20 @@ impl ProjectGitLab {
 
     pub async fn milestones(&self) -> Result<Vec<Milestone>, WebPlatformError> {
         let list = self
-            .pages(&self.project_api("/milestones"), &[("state", "active".into())])
+            .pages(
+                &self.project_api("/milestones"),
+                &[("state", "active".into())],
+            )
             .await?;
         Ok(list.iter().filter_map(milestone_of).collect())
     }
 
     /// Blob id of `path` on `git_ref`, `None` when the file does not exist.
-    pub async fn blob_id(&self, path: &str, git_ref: &str) -> Result<Option<String>, WebPlatformError> {
+    pub async fn blob_id(
+        &self,
+        path: &str,
+        git_ref: &str,
+    ) -> Result<Option<String>, WebPlatformError> {
         let api = self.project_api(&format!("/repository/files/{}", enc(path)));
         let resp = self
             .request(Method::HEAD, &api)
@@ -723,9 +775,16 @@ impl ProjectGitLab {
     }
 
     /// Content of `path` on `git_ref`, `None` when it does not exist.
-    pub async fn file(&self, path: &str, git_ref: &str) -> Result<Option<RepoFile>, WebPlatformError> {
+    pub async fn file(
+        &self,
+        path: &str,
+        git_ref: &str,
+    ) -> Result<Option<RepoFile>, WebPlatformError> {
         let api = self.project_api(&format!("/repository/files/{}", enc(path)));
-        match self.json(Method::GET, &api, &[("ref", git_ref.to_string())], None).await {
+        match self
+            .json(Method::GET, &api, &[("ref", git_ref.to_string())], None)
+            .await
+        {
             Ok(v) => {
                 use base64::Engine;
                 let raw = str_of(&v["content"]).replace(['\n', '\r'], "");
@@ -743,7 +802,9 @@ impl ProjectGitLab {
     }
 
     pub async fn default_branch(&self) -> Result<String, WebPlatformError> {
-        let v = self.json(Method::GET, &self.project_api(""), &[], None).await?;
+        let v = self
+            .json(Method::GET, &self.project_api(""), &[], None)
+            .await?;
         Ok(v["default_branch"].as_str().unwrap_or("main").to_string())
     }
 
@@ -787,7 +848,10 @@ impl ProjectGitLab {
         let list = self
             .pages(
                 &self.project_api("/merge_requests"),
-                &[("state", "opened".into()), ("target_branch", branch.to_string())],
+                &[
+                    ("state", "opened".into()),
+                    ("target_branch", branch.to_string()),
+                ],
             )
             .await?;
         Ok(list.iter().map(mr_of).collect())
@@ -795,7 +859,12 @@ impl ProjectGitLab {
 
     pub async fn mr(&self, iid: u64) -> Result<MergeRequest, WebPlatformError> {
         let v = self
-            .json(Method::GET, &self.project_api(&format!("/merge_requests/{iid}")), &[], None)
+            .json(
+                Method::GET,
+                &self.project_api(&format!("/merge_requests/{iid}")),
+                &[],
+                None,
+            )
             .await?;
         Ok(mr_of(&v))
     }
@@ -817,7 +886,11 @@ impl ProjectGitLab {
             .json(
                 Method::GET,
                 &self.project_api("/repository/compare"),
-                &[("from", branch.to_string()), ("to", base.to_string()), ("straight", "false".into())],
+                &[
+                    ("from", branch.to_string()),
+                    ("to", base.to_string()),
+                    ("straight", "false".into()),
+                ],
                 None,
             )
             .await?;

@@ -150,11 +150,7 @@ fn latest_with(notes: &[Note], marker: &str) -> Option<String> {
 }
 
 /// One project's raw inbox (no permissions).
-async fn collect(
-    project: &Project,
-    gl: &ProjectGitLab,
-    reminder_days: i64,
-) -> Result<Vec<Item>> {
+async fn collect(project: &Project, gl: &ProjectGitLab, reminder_days: i64) -> Result<Vec<Item>> {
     let now = Utc::now();
     let mut token_user: Option<String> = None;
     let mut items = Vec::new();
@@ -213,8 +209,7 @@ async fn collect(
             ItemKind::Gate => item.gate = stage.review_gate(),
             _ => {}
         }
-        item.overdue =
-            item.kind.waits_for_people() && now - since > Duration::days(reminder_days);
+        item.overdue = item.kind.waits_for_people() && now - since > Duration::days(reminder_days);
         items.push(item);
     }
 
@@ -234,7 +229,13 @@ async fn collect(
         let Some(note) = anchor::latest_note(&notes, MERGED_MARKER) else {
             continue;
         };
-        let mut item = base_item(project, &issue, ItemKind::Merged, Stage::Merging, note.created_at);
+        let mut item = base_item(
+            project,
+            &issue,
+            ItemKind::Merged,
+            Stage::Merging,
+            note.created_at,
+        );
         item.stage = None;
         item.message = Some(clip(&without_marker_lines(&note.body)));
         items.push(item);
@@ -242,7 +243,13 @@ async fn collect(
     Ok(items)
 }
 
-fn base_item(project: &Project, issue: &Issue, kind: ItemKind, stage: Stage, since: DateTime<Utc>) -> Item {
+fn base_item(
+    project: &Project,
+    issue: &Issue,
+    kind: ItemKind,
+    stage: Stage,
+    since: DateTime<Utc>,
+) -> Item {
     Item {
         project_id: project.id,
         project_name: project.name.clone(),
@@ -288,7 +295,10 @@ fn runtime_alerts(app: &AppState, project: &Project) -> Vec<Alert> {
 
 /// GitLab projects the user can see (admins: all).
 async fn projects_of(app: &AppState, claims: &Claims, only: Option<i64>) -> Result<Vec<Project>> {
-    let user_id: i64 = claims.sub.parse().map_err(|_| WebPlatformError::Unauthorized)?;
+    let user_id: i64 = claims
+        .sub
+        .parse()
+        .map_err(|_| WebPlatformError::Unauthorized)?;
     let (projects, _) = app
         .repo
         .list_projects_for_user(ProjectListFilter {
@@ -445,7 +455,10 @@ pub async fn remind_project(app: &AppState, project: &Project, days: i64) -> Res
             continue;
         }
         let who = recipients(app, project, item).await?;
-        manager.dispatcher.dispatch(&remind_event(project, item, days, &who)).await;
+        manager
+            .dispatcher
+            .dispatch(&remind_event(project, item, days, &who))
+            .await;
         sent += 1;
     }
     Ok(sent)
@@ -454,11 +467,17 @@ pub async fn remind_project(app: &AppState, project: &Project, days: i64) -> Res
 /// Reminders for every GitLab project (errors are logged per project).
 pub async fn remind_all(app: &AppState) {
     let days = reminder_days(app).await;
-    let ids: Vec<i64> = match app.repo.pool().get().map_err(WebPlatformError::from).and_then(|c| {
-        let mut stmt = c.prepare("SELECT id FROM projects WHERE platform = 'gitlab' ORDER BY id")?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        Ok(rows.collect::<std::result::Result<Vec<i64>, _>>()?)
-    }) {
+    let ids: Vec<i64> = match app
+        .repo
+        .pool()
+        .get()
+        .map_err(WebPlatformError::from)
+        .and_then(|c| {
+            let mut stmt =
+                c.prepare("SELECT id FROM projects WHERE platform = 'gitlab' ORDER BY id")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<std::result::Result<Vec<i64>, _>>()?)
+        }) {
         Ok(ids) => ids,
         Err(e) => {
             tracing::warn!(error = %e, "reminders: cannot list projects");

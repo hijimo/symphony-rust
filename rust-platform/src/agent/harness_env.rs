@@ -175,7 +175,11 @@ mod tests {
         assert_eq!(env, kv(&[("GITLAB_TOKEN", "dev-bot")]));
         assert_eq!(harness_token(parent).as_deref(), Some("dev-bot"));
         assert_eq!(
-            harness_token(kv(&[("GITLAB_TOKEN", "owner"), ("SYMPHONY_HARNESS_TOKEN", " ")])).as_deref(),
+            harness_token(kv(&[
+                ("GITLAB_TOKEN", "owner"),
+                ("SYMPHONY_HARNESS_TOKEN", " ")
+            ]))
+            .as_deref(),
             Some("owner")
         );
         assert_eq!(harness_token(Vec::new()), None);
@@ -183,9 +187,15 @@ mod tests {
 
     #[test]
     fn git_uses_only_the_askpass_helper() {
-        let env = git_credentials(std::path::Path::new("/ws/.symphony/askpass/git-askpass.sh"), "tok");
+        let env = git_credentials(
+            std::path::Path::new("/ws/.symphony/askpass/git-askpass.sh"),
+            "tok",
+        );
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-        assert_eq!(get("GIT_ASKPASS"), Some("/ws/.symphony/askpass/git-askpass.sh"));
+        assert_eq!(
+            get("GIT_ASKPASS"),
+            Some("/ws/.symphony/askpass/git-askpass.sh")
+        );
         assert_eq!(get("SYMPHONY_GIT_TOKEN"), Some("tok"));
         assert_eq!(get("GIT_TERMINAL_PROMPT"), Some("0"));
         // Personal credential helpers (keychain) are reset for the harness.

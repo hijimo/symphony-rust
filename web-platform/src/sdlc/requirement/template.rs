@@ -95,7 +95,9 @@ pub fn check(kind: Kind, description: &str) -> Vec<String> {
             Some(b) if b.trim().is_empty() && !OPTIONAL_BODY.contains(name) => {
                 problems.push(format!("章节「{name}」没有内容"))
             }
-            Some(b) if *name == "验收标准" && !b.lines().any(|l| l.trim_start().starts_with("- [")) => {
+            Some(b)
+                if *name == "验收标准" && !b.lines().any(|l| l.trim_start().starts_with("- [")) =>
+            {
                 problems.push("「验收标准」至少要有一条 `- [ ]` 条目".into())
             }
             _ => {}

@@ -24,12 +24,21 @@ async fn settings_are_validated_and_rendered_into_the_workflow() {
 
     let carol = app.member("carol", 30).await;
     let (st, _) = app
-        .call_as(&carol, reqwest::Method::PUT, &path(&app), Some(json!({"verifyCommand": "make test"})))
+        .call_as(
+            &carol,
+            reqwest::Method::PUT,
+            &path(&app),
+            Some(json!({"verifyCommand": "make test"})),
+        )
         .await;
     assert_eq!(st, 403);
-    let (st, _) = app.put(&path(&app), json!({"mcpServers": [{"command": "x"}]})).await;
+    let (st, _) = app
+        .put(&path(&app), json!({"mcpServers": [{"command": "x"}]}))
+        .await;
     assert_eq!(st, 400);
-    let (st, _) = app.put(&path(&app), json!({"maxToolRuntimeMs": 1000})).await;
+    let (st, _) = app
+        .put(&path(&app), json!({"maxToolRuntimeMs": 1000}))
+        .await;
     assert_eq!(st, 400);
     let (st, _) = app.put(&path(&app), json!({"verifyCommand": "a\nb"})).await;
     assert_eq!(st, 400);
@@ -45,10 +54,17 @@ async fn settings_are_validated_and_rendered_into_the_workflow() {
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["data"]["protectedPaths"], json!(["scripts/verify.sh"]));
 
-    let (st, w) = app.get(&format!("/api/projects/{}/workflow", app.project_id)).await;
+    let (st, w) = app
+        .get(&format!("/api/projects/{}/workflow", app.project_id))
+        .await;
     assert_eq!(st, 200, "{w}");
     let content = w["data"]["content"].as_str().unwrap();
-    let fm = content.strip_prefix("---\n").unwrap().split("\n---\n").next().unwrap();
+    let fm = content
+        .strip_prefix("---\n")
+        .unwrap()
+        .split("\n---\n")
+        .next()
+        .unwrap();
     let y: serde_yaml::Value = serde_yaml::from_str(fm).unwrap();
     assert_eq!(y["agent"]["mcp_servers"][0]["name"], "docs");
     assert_eq!(y["agent"]["max_tool_runtime_ms"], 7_200_000);
@@ -64,14 +80,20 @@ async fn the_harness_token_must_belong_to_a_developer() {
     app.gitlab.add_member("maint-bot", 40);
     app.gitlab.add_member("dev-bot", 30);
     app.gitlab.add_member("guest-bot", 20);
-    for (t, u) in [("maint-token", "maint-bot"), ("dev-token", "dev-bot"), ("guest-token", "guest-bot")] {
+    for (t, u) in [
+        ("maint-token", "maint-bot"),
+        ("dev-token", "dev-bot"),
+        ("guest-token", "guest-bot"),
+    ] {
         app.gitlab.tokens.lock().unwrap().insert(t.into(), u.into());
     }
     for bad in ["maint-token", "guest-token", "unknown-token"] {
         let (st, v) = app.put(&path(&app), json!({"harnessToken": bad})).await;
         assert_eq!(st, 400, "{bad}: {v}");
     }
-    let (st, v) = app.put(&path(&app), json!({"harnessToken": "dev-token"})).await;
+    let (st, v) = app
+        .put(&path(&app), json!({"harnessToken": "dev-token"}))
+        .await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["data"]["harnessUser"], "dev-bot");
     assert_eq!(v["data"]["hasHarnessToken"], true);
@@ -95,7 +117,9 @@ async fn the_harness_token_must_belong_to_a_developer() {
     );
     // Other settings keep the token; an empty token removes it.
     app.put(&path(&app), json!({"verifyCommand": "make"})).await;
-    assert!(settings::harness_token(&app.pool(), &KEY, app.project_id).unwrap().is_some());
+    assert!(settings::harness_token(&app.pool(), &KEY, app.project_id)
+        .unwrap()
+        .is_some());
     let (_, v) = app.put(&path(&app), json!({"harnessToken": ""})).await;
     assert_eq!(v["data"]["hasHarnessToken"], false);
 }
@@ -130,7 +154,13 @@ async fn spawned_worker_gets_the_harness_token_and_its_account() {
         .await;
     let project_id = app.get_project_id(&body);
     let pool = app.repo.pool();
-    settings::store_token(&pool, &[0x42u8; 32], project_id, Some(("dev-token", "dev-bot"))).unwrap();
+    settings::store_token(
+        &pool,
+        &[0x42u8; 32],
+        project_id,
+        Some(("dev-token", "dev-bot")),
+    )
+    .unwrap();
     pool.get()
         .unwrap()
         .execute(
@@ -139,7 +169,11 @@ async fn spawned_worker_gets_the_harness_token_and_its_account() {
         )
         .unwrap();
     let resp = app
-        .post(&format!("/api/projects/{project_id}/start"), &json!({}), Some(&app.admin_token))
+        .post(
+            &format!("/api/projects/{project_id}/start"),
+            &json!({}),
+            Some(&app.admin_token),
+        )
         .await;
     assert_eq!(resp.status(), 200);
     for _ in 0..200 {
@@ -149,11 +183,25 @@ async fn spawned_worker_gets_the_harness_token_and_its_account() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     let dump = std::fs::read_to_string(&env_out).unwrap();
-    assert!(dump.lines().any(|l| l == "SYMPHONY_HARNESS_TOKEN=dev-token"), "{dump}");
-    assert!(dump.lines().any(|l| l == "SYMPHONY_HARNESS_USER=dev-bot"), "{dump}");
+    assert!(
+        dump.lines()
+            .any(|l| l == "SYMPHONY_HARNESS_TOKEN=dev-token"),
+        "{dump}"
+    );
+    assert!(
+        dump.lines().any(|l| l == "SYMPHONY_HARNESS_USER=dev-bot"),
+        "{dump}"
+    );
     let workflow = std::fs::read_to_string(format!("{}.workflow", env_out.display())).unwrap();
-    assert!(workflow.contains("verify:\n  command: \"make verify\""), "{workflow}");
+    assert!(
+        workflow.contains("verify:\n  command: \"make verify\""),
+        "{workflow}"
+    );
     let _ = app
-        .post(&format!("/api/projects/{project_id}/stop"), &json!({}), Some(&app.admin_token))
+        .post(
+            &format!("/api/projects/{project_id}/stop"),
+            &json!({}),
+            Some(&app.admin_token),
+        )
         .await;
 }

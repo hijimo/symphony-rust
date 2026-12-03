@@ -490,10 +490,17 @@ async fn generating_an_intent_creates_a_requirement_issue_with_the_evidence() {
     let issue = app.gitlab.issue(iid as u64);
     assert_eq!(issue.title, "Checkout returns 500");
     for l in ["source:signal", "track:full", "type/bug", "doc:intent"] {
-        assert!(issue.labels.contains(&l.to_string()), "{l}: {:?}", issue.labels);
+        assert!(
+            issue.labels.contains(&l.to_string()),
+            "{l}: {:?}",
+            issue.labels
+        );
     }
     let desc = issue.description.unwrap_or_default();
-    assert!(desc.contains("## 证据") && desc.contains("外部数据"), "{desc}");
+    assert!(
+        desc.contains("## 证据") && desc.contains("外部数据"),
+        "{desc}"
+    );
     assert!(desc.contains("https://grafana.local/d/1"), "{desc}");
     // The evidence stays data inside a code block.
     let fenced = desc.split("```text").nth(1).unwrap_or_default();

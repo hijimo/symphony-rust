@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::anchor::{self, SPEC_MARKER, TASKS_MARKER, WORKPAD_MARKER};
 use super::context::Ctx;
-use super::gitlab::{IssueQuery, Milestone, MergeRequest, TaskNode};
+use super::gitlab::{IssueQuery, MergeRequest, Milestone, TaskNode};
 use super::{gates, has_label, internal, runs, store, Kind, Stage, Track};
 use super::{LABEL_BLOCKED, LABEL_CANCELLED, LABEL_FAILED};
 use crate::error::WebPlatformError;
@@ -136,7 +136,9 @@ pub struct Detail {
 pub async fn detail(ctx: &Ctx, iid: u64) -> Result<Detail> {
     let issue = ctx.gl.issue(iid).await?;
     if issue.issue_type != "issue" {
-        return Err(WebPlatformError::BadRequest(format!("#{iid} 是子 Task，不是需求")));
+        return Err(WebPlatformError::BadRequest(format!(
+            "#{iid} 是子 Task，不是需求"
+        )));
     }
     let notes = ctx.gl.notes(iid).await?;
     let tasks = ctx.gl.child_tasks(iid).await?;
@@ -180,7 +182,11 @@ pub async fn detail(ctx: &Ctx, iid: u64) -> Result<Detail> {
     let runtime: &RuntimeStateCache = &ctx.app.runtime_state;
     let current_run = runtime
         .get(ctx.project.id, Instance::Dev)
-        .and_then(|s| s.running.into_iter().find(|r| r.issue_id == iid.to_string()))
+        .and_then(|s| {
+            s.running
+                .into_iter()
+                .find(|r| r.issue_id == iid.to_string())
+        })
         .map(|r| CurrentRun {
             state: r.state,
             started_at: r.started_at,

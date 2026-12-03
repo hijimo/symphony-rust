@@ -164,11 +164,22 @@ mod tests {
     #[test]
     fn last_registered_integration_branch_wins() {
         let notes = vec![
-            note(1, 0, "<!-- symphony:workpad -->\n<!-- symphony:integration branch=integration/5-a -->"),
-            note(2, 1, "<!-- symphony:workpad -->\n<!-- symphony:integration branch=integration/5-b -->"),
+            note(
+                1,
+                0,
+                "<!-- symphony:workpad -->\n<!-- symphony:integration branch=integration/5-a -->",
+            ),
+            note(
+                2,
+                1,
+                "<!-- symphony:workpad -->\n<!-- symphony:integration branch=integration/5-b -->",
+            ),
             note(3, 2, "unrelated"),
         ];
-        assert_eq!(integration_branch(&notes).as_deref(), Some("integration/5-b"));
+        assert_eq!(
+            integration_branch(&notes).as_deref(),
+            Some("integration/5-b")
+        );
         assert_eq!(integration_branch(&notes[2..]), None);
     }
 }

@@ -70,11 +70,7 @@ pub fn defuse(text: &str) -> String {
 }
 
 fn fence_for(text: &str) -> String {
-    let longest = text
-        .split(|c| c != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     "`".repeat(longest.max(2) + 1)
 }
 
@@ -170,7 +166,10 @@ fn event(ctx: &Ctx, iid: u64, kind: &str, gate: Option<Gate>, detail: Option<&st
 }
 
 async fn record_approval(ctx: &Ctx, issue: &Issue, gate: Gate, a: &Anchor) -> Result<()> {
-    let note = ctx.gl.create_note(issue.iid, &snapshot(ctx, gate, a)).await?;
+    let note = ctx
+        .gl
+        .create_note(issue.iid, &snapshot(ctx, gate, a))
+        .await?;
     ensure_record(ctx, issue)?;
     store::record_approval(
         &ctx.pool(),
@@ -211,7 +210,8 @@ pub async fn changes(ctx: &Ctx, issue: &Issue) -> Result<Vec<Change>> {
         }
         let approval = valid.iter().find(|a| a.gate == gate);
         let now = current_anchor(ctx, issue, gate).await?;
-        if approval.map(|a| &a.content_hash) == now.as_ref().map(|n| &n.hash) && approval.is_some() {
+        if approval.map(|a| &a.content_hash) == now.as_ref().map(|n| &n.hash) && approval.is_some()
+        {
             continue;
         }
         out.push(Change {
@@ -307,8 +307,7 @@ pub async fn review(ctx: &Ctx, iid: u64) -> Result<Review> {
                     anchor::latest_note(&notes, anchor::ADMISSION_MARKER).map(|n| n.body.clone());
             }
             Gate::G2 => {
-                out.architecture_impact =
-                    a.as_ref().and_then(|a| section(&a.text, "架构影响"));
+                out.architecture_impact = a.as_ref().and_then(|a| section(&a.text, "架构影响"));
             }
             Gate::G3 => out.tasks = ctx.gl.child_tasks(iid).await?,
         }
@@ -332,9 +331,9 @@ pub async fn approve(ctx: &Ctx, iid: u64, gate: Gate, content_hash: &str) -> Res
     let issue = open_issue(ctx, iid).await?;
     ensure_stage(&issue, &[gate.review_stage()])?;
     ctx.require_decider(gate).await?;
-    let a = current_anchor(ctx, &issue, gate)
-        .await?
-        .ok_or_else(|| WebPlatformError::Conflict(format!("没有可审批的 {}", gate.content_name())))?;
+    let a = current_anchor(ctx, &issue, gate).await?.ok_or_else(|| {
+        WebPlatformError::Conflict(format!("没有可审批的 {}", gate.content_name()))
+    })?;
     if a.hash != content_hash.trim() {
         return Err(WebPlatformError::Conflict(format!(
             "{} 在你审阅之后变了，请刷新后重新审阅",
@@ -406,10 +405,22 @@ pub async fn reject(ctx: &Ctx, iid: u64, reason: &str) -> Result<Value> {
 }
 
 /// "接受变更" (§3.4): approve the current content of every changed gate.
-pub async fn accept_change(ctx: &Ctx, iid: u64, hashes: &BTreeMap<String, String>) -> Result<Value> {
+pub async fn accept_change(
+    ctx: &Ctx,
+    iid: u64,
+    hashes: &BTreeMap<String, String>,
+) -> Result<Value> {
     let _g = lock(ctx.project.id, iid).await;
     let issue = open_issue(ctx, iid).await?;
-    let st = ensure_stage(&issue, &[Stage::Todo, Stage::InProgress, Stage::Merging, Stage::MergeReview])?;
+    let st = ensure_stage(
+        &issue,
+        &[
+            Stage::Todo,
+            Stage::InProgress,
+            Stage::Merging,
+            Stage::MergeReview,
+        ],
+    )?;
     let changed = changes(ctx, &issue).await?;
     if changed.is_empty() {
         return Err(WebPlatformError::Conflict("审批过的内容没有变化".into()));
@@ -472,7 +483,15 @@ pub async fn send_back(ctx: &Ctx, iid: u64, to: &str, reason: &str) -> Result<Va
     let reason = required_text("退回理由", reason)?;
     let _g = lock(ctx.project.id, iid).await;
     let issue = open_issue(ctx, iid).await?;
-    ensure_stage(&issue, &[Stage::Todo, Stage::InProgress, Stage::Merging, Stage::MergeReview])?;
+    ensure_stage(
+        &issue,
+        &[
+            Stage::Todo,
+            Stage::InProgress,
+            Stage::Merging,
+            Stage::MergeReview,
+        ],
+    )?;
     ctx.require_decider(from_gate).await?;
     let body = format!(
         "<!-- symphony:sent-back to={} -->\n**退回到 {}**（{}，{}）\n\n{}\n\n{} 及之后的审批已失效。集成分支和已合入的 Task 保留；plan 阶段核对已有 Task（保留、关闭或新增）并更新 Task 清单。",
@@ -551,7 +570,13 @@ pub async fn cancel(ctx: &Ctx, iid: u64, reason: &str) -> Result<Value> {
         ctx.gl.close_issue(t.iid).await?;
         closed_tasks.push(format!("#{}", t.iid));
     }
-    let list = |v: &[String]| if v.is_empty() { "无".to_string() } else { v.join("、") };
+    let list = |v: &[String]| {
+        if v.is_empty() {
+            "无".to_string()
+        } else {
+            v.join("、")
+        }
+    };
     let branch_line = branch.as_ref().map_or(String::new(), |b| {
         format!("\n\n集成分支 `{b}` 保留，需要删除时在 Symphony 的需求详情页确认。")
     });
@@ -567,7 +592,9 @@ pub async fn cancel(ctx: &Ctx, iid: u64, reason: &str) -> Result<Value> {
     ensure_record(ctx, &issue)?;
     event(ctx, iid, "cancelled", None, Some(&reason))?;
     close_cancelled(ctx, iid).await?;
-    Ok(json!({"iid": iid, "closedMrs": closed_mrs, "closedTasks": closed_tasks, "integrationBranch": branch}))
+    Ok(
+        json!({"iid": iid, "closedMrs": closed_mrs, "closedTasks": closed_tasks, "integrationBranch": branch}),
+    )
 }
 
 /// Delete the integration branch of a cancelled requirement.
@@ -575,7 +602,9 @@ pub async fn delete_integration_branch(ctx: &Ctx, iid: u64) -> Result<Value> {
     let _g = lock(ctx.project.id, iid).await;
     let issue = ctx.gl.issue(iid).await?;
     if !(issue.closed() && has_label(&issue.labels, LABEL_CANCELLED)) {
-        return Err(WebPlatformError::Conflict("只有已取消的需求可以删除集成分支".into()));
+        return Err(WebPlatformError::Conflict(
+            "只有已取消的需求可以删除集成分支".into(),
+        ));
     }
     may_edit(ctx, iid).await?;
     let notes = ctx.gl.notes(iid).await?;

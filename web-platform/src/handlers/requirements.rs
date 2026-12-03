@@ -189,7 +189,6 @@ pub async fn answer(
     ok(gates::answer(&ctx, iid, &b.answer).await?)
 }
 
-
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
     pub state: Option<String>,

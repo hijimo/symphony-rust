@@ -240,7 +240,11 @@ pub fn add_merge_confirmation(
     Ok(())
 }
 
-pub fn merge_confirmations(pool: &DbPool, project_id: i64, iid: u64) -> Result<Vec<MergeConfirmation>> {
+pub fn merge_confirmations(
+    pool: &DbPool,
+    project_id: i64,
+    iid: u64,
+) -> Result<Vec<MergeConfirmation>> {
     let c = pool.get()?;
     let mut stmt = c.prepare(
         "SELECT head_sha, confirmer_name, confirmed_at FROM merge_confirmations
@@ -268,7 +272,14 @@ pub fn add_event(
     pool.get()?.execute(
         "INSERT INTO requirement_events (project_id, issue_iid, kind, gate, actor, detail)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![project_id, iid as i64, kind, gate.map(|g| g.as_str()), actor, detail],
+        params![
+            project_id,
+            iid as i64,
+            kind,
+            gate.map(|g| g.as_str()),
+            actor,
+            detail
+        ],
     )?;
     Ok(())
 }
@@ -334,10 +345,20 @@ mod tests {
         approve(&pool, Gate::G3, "sha256:d");
         let valid = valid_approvals(&pool, 1, 5).unwrap();
         assert_eq!(
-            valid.iter().map(|a| (a.gate, a.content_hash.as_str())).collect::<Vec<_>>(),
-            vec![(Gate::G1, "sha256:b"), (Gate::G2, "sha256:c"), (Gate::G3, "sha256:d")]
+            valid
+                .iter()
+                .map(|a| (a.gate, a.content_hash.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Gate::G1, "sha256:b"),
+                (Gate::G2, "sha256:c"),
+                (Gate::G3, "sha256:d")
+            ]
         );
-        assert_eq!(invalidate_from(&pool, 1, 5, Gate::G2, "退回 Spec").unwrap(), 2);
+        assert_eq!(
+            invalidate_from(&pool, 1, 5, Gate::G2, "退回 Spec").unwrap(),
+            2
+        );
         let valid = valid_approvals(&pool, 1, 5).unwrap();
         assert_eq!(valid.len(), 1);
         assert_eq!(valid[0].gate, Gate::G1);
@@ -361,7 +382,10 @@ mod tests {
         insert(&pool, &new(Track::Plan)).unwrap();
         insert(&pool, &new(Track::Full)).unwrap();
         let r = get(&pool, 1, 5).unwrap().unwrap();
-        assert_eq!((r.track, r.kind, r.signal_id), (Track::Plan, Kind::Bug, Some(3)));
+        assert_eq!(
+            (r.track, r.kind, r.signal_id),
+            (Track::Plan, Kind::Bug, Some(3))
+        );
         assert!(get(&pool, 1, 6).unwrap().is_none());
         add_merge_confirmation(&pool, 1, 5, "abc", None, "bob").unwrap();
         add_merge_confirmation(&pool, 1, 5, "abc", None, "bob").unwrap();

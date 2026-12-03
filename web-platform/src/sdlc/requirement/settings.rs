@@ -137,12 +137,24 @@ fn validate_mcp(servers: &[Value]) -> Result<()> {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|n| !n.is_empty() && n.len() <= 64)
-            .ok_or_else(|| WebPlatformError::BadRequest("每个 MCP 服务器都需要 name（不超过 64 个字符）".into()))?;
+            .ok_or_else(|| {
+                WebPlatformError::BadRequest(
+                    "每个 MCP 服务器都需要 name（不超过 64 个字符）".into(),
+                )
+            })?;
         if !names.insert(name.to_string()) {
-            return Err(WebPlatformError::BadRequest(format!("MCP 服务器 {name} 重复")));
+            return Err(WebPlatformError::BadRequest(format!(
+                "MCP 服务器 {name} 重复"
+            )));
         }
-        let has_command = s.get("command").and_then(Value::as_str).is_some_and(|c| !c.trim().is_empty());
-        let has_url = s.get("url").and_then(Value::as_str).is_some_and(|u| u.starts_with("http"));
+        let has_command = s
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| !c.trim().is_empty());
+        let has_url = s
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|u| u.starts_with("http"));
         if !has_command && !has_url {
             return Err(WebPlatformError::BadRequest(format!(
                 "MCP 服务器 {name} 需要 command 或 url"
@@ -155,7 +167,9 @@ fn validate_mcp(servers: &[Value]) -> Result<()> {
 fn one_line(field: &str, v: &str, max: usize) -> Result<String> {
     let v = v.trim();
     if v.contains('\n') || v.contains('\r') || v.chars().count() > max {
-        return Err(WebPlatformError::BadRequest(format!("{field}必须是一行，且不超过 {max} 个字符")));
+        return Err(WebPlatformError::BadRequest(format!(
+            "{field}必须是一行，且不超过 {max} 个字符"
+        )));
     }
     Ok(v.to_string())
 }
@@ -283,7 +297,9 @@ mod tests {
     #[test]
     fn mcp_entries_need_a_unique_name_and_a_command_or_url() {
         assert!(validate_mcp(&[json!({"name": "docs", "command": "docs-mcp"})]).is_ok());
-        assert!(validate_mcp(&[json!({"name": "web", "type": "http", "url": "https://m"})]).is_ok());
+        assert!(
+            validate_mcp(&[json!({"name": "web", "type": "http", "url": "https://m"})]).is_ok()
+        );
         assert!(validate_mcp(&[json!({"command": "x"})]).is_err());
         assert!(validate_mcp(&[json!({"name": "x"})]).is_err());
         assert!(validate_mcp(&[
