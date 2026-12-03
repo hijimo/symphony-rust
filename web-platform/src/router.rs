@@ -323,7 +323,33 @@ pub fn create_router_with_static_dir(state: AppState, static_dir: Option<PathBuf
         // Requirement flow carried by GitLab issues (harness refactor §3, §4).
         .route(
             "/api/projects/{id}/requirements",
-            get(requirements::list),
+            get(requirements::list).post(requirements::submit),
+        )
+        .route(
+            "/api/projects/{id}/requirements/new/context",
+            get(requirements::new_context),
+        )
+        .route(
+            "/api/projects/{id}/requirements/new/similar",
+            get(requirements::similar),
+        )
+        .route(
+            "/api/projects/{id}/requirements/new/chat",
+            post(requirements::chat),
+        )
+        .route(
+            "/api/projects/{id}/requirements/new/upload",
+            post(requirements::upload).layer(axum::extract::DefaultBodyLimit::max(
+                crate::sdlc::requirement::intent::MAX_UPLOAD + 1024,
+            )),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/resubmit",
+            post(requirements::resubmit),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/admission",
+            post(requirements::admission),
         )
         .route(
             "/api/projects/{id}/requirements/{iid}",

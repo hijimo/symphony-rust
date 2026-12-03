@@ -255,13 +255,15 @@ pub fn evidence_block(s: &Signal) -> String {
     )
 }
 
-/// POST /api/projects/{id}/signals/{signal_id}/intent — start an incident
-/// document flow from the signal and let the AI draft intent.md (§3 S4).
+/// POST /api/projects/{id}/signals/{signal_id}/intent — create a
+/// requirement from the signal. GitLab projects: an issue whose "证据"
+/// section holds the redacted evidence, drafted by the LLM and sent to G1
+/// (harness refactor §4.1). Other platforms keep the document flow.
 pub async fn create_intent(
     State(state): State<AppState>,
     claims: axum::Extension<Claims>,
     Path((project_id, signal_id)): Path<(i64, i64)>,
-) -> Result<Json<ResponseData<crate::sdlc::service::FlowView>>, WebPlatformError> {
+) -> Result<Json<ResponseData<serde_json::Value>>, WebPlatformError> {
     require_project_member(&claims, project_id, &state.repo).await?;
     let uid = user_id(&claims)?;
     let project = state
@@ -270,12 +272,31 @@ pub async fn create_intent(
         .await?
         .ok_or_else(|| WebPlatformError::NotFound("Project not found".into()))?;
     let store = &state.sdlc.signals;
+    // Build the context before claiming: a missing project token must not
+    // leave the signal claimed.
+    let ctx = if project.platform == "gitlab" {
+        Some(crate::sdlc::requirement::context::Ctx::new(&state, &claims, project_id).await?)
+    } else {
+        None
+    };
     let Some(sig) = store.claim_for_intent(project_id, signal_id, uid).await? else {
         return Err(match store.get(project_id, signal_id).await? {
             Some(_) => WebPlatformError::Conflict("该信号已处理（已生成 intent 或已忽略）".into()),
             None => WebPlatformError::NotFound("信号不存在".into()),
         });
     };
+    if let Some(ctx) = ctx {
+        let created = match crate::sdlc::requirement::signal::create(&ctx, &sig).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = store.release_claim(signal_id).await;
+                return Err(e);
+            }
+        };
+        let iid = created["iid"].as_i64().unwrap_or_default();
+        store.link_issue(signal_id, iid).await?;
+        return Ok(Json(ResponseData::success(created)));
+    }
     let ctx = crate::sdlc::service::Ctx {
         app: state.clone(),
         project: project.clone(),
@@ -322,11 +343,13 @@ pub async fn create_intent(
         None,
         Some(evidence_block(&sig)),
     );
-    Ok(Json(ResponseData::success(view)))
+    Ok(Json(ResponseData::success(
+        serde_json::to_value(view).map_err(|e| WebPlatformError::Internal(e.to_string()))?,
+    )))
 }
 
 /// Label on issues created from a signal.
-pub const SIGNAL_LABEL: &str = "source:signal";
+pub const SIGNAL_LABEL: &str = crate::sdlc::requirement::signal::SIGNAL_LABEL;
 
 /// The key that authenticates this request, if any.
 async fn authenticate(

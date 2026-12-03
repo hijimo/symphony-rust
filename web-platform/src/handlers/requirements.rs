@@ -252,3 +252,92 @@ pub async fn resume_dispatch(
         .map_err(|e| WebPlatformError::ExternalService(format!("恢复派发失败：{e}")))?;
     ok(serde_json::json!({"resumed": true}))
 }
+
+// ---------------------------------------------------------- new requirement
+
+use crate::sdlc::requirement::intent;
+
+/// `GET .../requirements/new/context`: architecture document (cached by
+/// blob id), milestones, templates (design §4.2).
+pub async fn new_context(
+    State(state): State<AppState>,
+    claims: axum::Extension<Claims>,
+    Path(project_id): Path<i64>,
+) -> ApiResult {
+    let ctx = Ctx::new(&state, &claims, project_id).await?;
+    ok(intent::page_context(&ctx).await?)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SimilarQuery {
+    #[serde(default)]
+    pub q: String,
+    pub exclude: Option<u64>,
+}
+
+/// `GET .../requirements/new/similar?q=` (the page debounces by 2 s).
+pub async fn similar(
+    State(state): State<AppState>,
+    claims: axum::Extension<Claims>,
+    Path(project_id): Path<i64>,
+    axum::extract::Query(q): axum::extract::Query<SimilarQuery>,
+) -> ApiResult {
+    let ctx = Ctx::new(&state, &claims, project_id).await?;
+    ok(intent::similar(&ctx, &q.q, q.exclude).await?)
+}
+
+pub async fn chat(
+    State(state): State<AppState>,
+    claims: axum::Extension<Claims>,
+    Path(project_id): Path<i64>,
+    Json(b): Json<intent::ChatRequest>,
+) -> ApiResult {
+    let ctx = Ctx::new(&state, &claims, project_id).await?;
+    ok(intent::chat(&ctx, b).await?)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UploadQuery {
+    #[serde(default)]
+    pub filename: String,
+}
+
+pub async fn upload(
+    State(state): State<AppState>,
+    claims: axum::Extension<Claims>,
+    Path(project_id): Path<i64>,
+    axum::extract::Query(q): axum::extract::Query<UploadQuery>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let ctx = Ctx::new(&state, &claims, project_id).await?;
+    ok(intent::upload(&ctx, &q.filename, body.to_vec()).await?)
+}
+
+pub async fn submit(
+    State(state): State<AppState>,
+    claims: axum::Extension<Claims>,
+    Path(project_id): Path<i64>,
+    Json(b): Json<intent::SubmitRequest>,
+) -> ApiResult {
+    let ctx = Ctx::new(&state, &claims, project_id).await?;
+    ok(intent::submit(&ctx, b).await?)
+}
+
+pub async fn resubmit(
+    State(state): State<AppState>,
+    claims: axum::Extension<Claims>,
+    Path((project_id, iid)): Path<(i64, u64)>,
+    Json(b): Json<intent::ResubmitRequest>,
+) -> ApiResult {
+    let ctx = Ctx::new(&state, &claims, project_id).await?;
+    ok(intent::resubmit(&ctx, iid, b).await?)
+}
+
+pub async fn admission(
+    State(state): State<AppState>,
+    claims: axum::Extension<Claims>,
+    Path((project_id, iid)): Path<(i64, u64)>,
+) -> ApiResult {
+    let ctx = Ctx::new(&state, &claims, project_id).await?;
+    ok(intent::refresh_admission(&ctx, iid).await?)
+}

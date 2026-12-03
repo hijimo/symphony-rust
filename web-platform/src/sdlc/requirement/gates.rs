@@ -501,7 +501,9 @@ pub async fn send_back(ctx: &Ctx, iid: u64, to: &str, reason: &str) -> Result<Va
     Ok(done(&issue, Some(target)))
 }
 
-async fn may_cancel(ctx: &Ctx, iid: u64) -> Result<()> {
+/// Project owners, the person who submitted the requirement and G1
+/// deciders may cancel or rewrite it.
+pub async fn may_edit(ctx: &Ctx, iid: u64) -> Result<()> {
     if ctx.is_owner().await? || ctx.may_decide(Gate::G1).await? {
         return Ok(());
     }
@@ -510,7 +512,7 @@ async fn may_cancel(ctx: &Ctx, iid: u64) -> Result<()> {
         return Ok(());
     }
     Err(WebPlatformError::ForbiddenWithReason(
-        "只有项目 owner、提需求的人或 G1 审批人可以取消需求".into(),
+        "只有项目 owner、提需求的人或 G1 审批人可以修改或取消需求".into(),
     ))
 }
 
@@ -520,7 +522,7 @@ pub async fn cancel(ctx: &Ctx, iid: u64, reason: &str) -> Result<Value> {
     let reason = required_text("取消理由", reason)?;
     let _g = lock(ctx.project.id, iid).await;
     let issue = open_issue(ctx, iid).await?;
-    may_cancel(ctx, iid).await?;
+    may_edit(ctx, iid).await?;
     let notes = ctx.gl.notes(iid).await?;
     let branch = anchor::integration_branch(&notes);
     let tasks = ctx.gl.child_tasks(iid).await?;
@@ -575,7 +577,7 @@ pub async fn delete_integration_branch(ctx: &Ctx, iid: u64) -> Result<Value> {
     if !(issue.closed() && has_label(&issue.labels, LABEL_CANCELLED)) {
         return Err(WebPlatformError::Conflict("只有已取消的需求可以删除集成分支".into()));
     }
-    may_cancel(ctx, iid).await?;
+    may_edit(ctx, iid).await?;
     let notes = ctx.gl.notes(iid).await?;
     let branch = anchor::integration_branch(&notes)
         .ok_or_else(|| WebPlatformError::NotFound("这个需求没有登记集成分支".into()))?;

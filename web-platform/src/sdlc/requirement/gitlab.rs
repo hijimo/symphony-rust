@@ -300,6 +300,11 @@ impl ProjectGitLab {
         &self.project
     }
 
+    /// `<host>/<project path>`: identifies the project across instances.
+    pub fn project_url(&self) -> String {
+        format!("{}/{}", self.host, self.project)
+    }
+
     fn project_api(&self, rest: &str) -> String {
         format!("/projects/{}{rest}", enc(&self.project))
     }
@@ -424,6 +429,23 @@ impl ProjectGitLab {
             &self.project_api(&format!("/issues/{iid}")),
             &[],
             Some(json!({"description": description})),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Replace title and description.
+    pub async fn set_title_and_description(
+        &self,
+        iid: u64,
+        title: &str,
+        description: &str,
+    ) -> Result<(), WebPlatformError> {
+        self.send(
+            Method::PUT,
+            &self.project_api(&format!("/issues/{iid}")),
+            &[],
+            Some(json!({"title": title, "description": description})),
         )
         .await
         .map(|_| ())

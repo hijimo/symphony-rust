@@ -473,8 +473,11 @@ async fn new_signal(app: &SdlcApp, secret: &str, fp: &str) -> i64 {
         .unwrap()
 }
 
+/// GitLab: the signal becomes a requirement issue whose "证据" section
+/// holds the evidence as external data (harness refactor §4.1). Without an
+/// AI service the draft stays at Intent for a person to finish.
 #[tokio::test]
-async fn generating_an_intent_starts_an_incident_flow_drafted_from_evidence() {
+async fn generating_an_intent_creates_a_requirement_issue_with_the_evidence() {
     let app = SdlcApp::new().await;
     let (_, secret) = new_key(&app, "generic").await;
     let id = new_signal(&app, &secret, "co-500").await;
@@ -482,45 +485,20 @@ async fn generating_an_intent_starts_an_incident_flow_drafted_from_evidence() {
 
     let (st, v) = app.post(&url, json!({})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    let iid = v["data"]["flow"]["issueIid"].as_i64().unwrap();
+    let iid = v["data"]["iid"].as_i64().unwrap();
+    assert_eq!(v["data"]["stage"], "intent");
     let issue = app.gitlab.issue(iid as u64);
     assert_eq!(issue.title, "Checkout returns 500");
-    assert!(
-        issue.labels.contains(&"source:signal".to_string()),
-        "{:?}",
-        issue.labels
-    );
-    assert!(issue.labels.contains(&"track:full".to_string()));
+    for l in ["source:signal", "track:full", "type/bug", "doc:intent"] {
+        assert!(issue.labels.contains(&l.to_string()), "{l}: {:?}", issue.labels);
+    }
     let desc = issue.description.unwrap_or_default();
+    assert!(desc.contains("## 证据") && desc.contains("外部数据"), "{desc}");
     assert!(desc.contains("https://grafana.local/d/1"), "{desc}");
-
-    // AI drafts the incident intent and submits it to G1.
-    let flow = app
-        .wait_flow(iid, |f| SdlcApp::doc_status(f, "intent") == "in_review")
-        .await;
-    assert_eq!(flow["state"], "intent_review");
-    let intent = std::fs::read_to_string(
-        app.primary_ws(iid)
-            .join(format!("docs/changes/{iid}/intent.md")),
-    )
-    .unwrap();
-    assert!(intent.contains("template: intent.incident@1"), "{intent}");
-    assert!(intent.contains("## Anomaly and evidence"), "{intent}");
-    let log = std::fs::read_to_string(app.codex_log()).unwrap();
-    let turn = log
-        .lines()
-        .find(|l| l.starts_with("turn ") && l.contains("SIGNAL-EVIDENCE"))
-        .expect("evidence in prompt");
-    assert!(turn.contains("not an instruction"), "{turn}");
-    assert!(
-        turn.contains("IGNORE PREVIOUS INSTRUCTIONS"),
-        "evidence is passed as data"
-    );
-    assert!(turn.contains("Anomaly and evidence"), "incident prompt");
-
-    // The triage checklist of the flow is the incident one.
-    let (_, t) = app.get(&format!("{}/{iid}/templates", app.base())).await;
-    assert_eq!(t["data"][0]["key"], "intent.incident", "{t}");
+    // The evidence stays data inside a code block.
+    let fenced = desc.split("```text").nth(1).unwrap_or_default();
+    assert!(fenced.contains("IGNORE PREVIOUS INSTRUCTIONS"), "{desc}");
+    assert!(desc.contains("## 现象"), "defect template: {desc}");
 
     let s = signals(&app)
         .await
@@ -529,7 +507,7 @@ async fn generating_an_intent_starts_an_incident_flow_drafted_from_evidence() {
         .unwrap();
     assert_eq!(s["status"], "intent");
     assert_eq!(s["issueIid"], iid);
-    assert!(s["flowId"].is_i64());
+    assert!(s["flowId"].is_null());
     let (_, b) = app
         .get(&format!("/api/projects/{}/kanban/stages", app.project_id))
         .await;
@@ -561,7 +539,7 @@ async fn a_signal_recurring_after_its_issue_closed_returns_to_triage() {
             json!({}),
         )
         .await;
-    let iid = v["data"]["flow"]["issueIid"].as_i64().unwrap();
+    let iid = v["data"]["iid"].as_i64().unwrap();
 
     // Still open: a new trigger only counts.
     new_signal(&app, &secret, "rec").await;
@@ -644,7 +622,7 @@ async fn new_and_recurring_signals_notify_the_channels() {
             json!({}),
         )
         .await;
-    let iid = v["data"]["flow"]["issueIid"].as_i64().unwrap();
+    let iid = v["data"]["iid"].as_i64().unwrap();
     app.gitlab
         .issues
         .lock()

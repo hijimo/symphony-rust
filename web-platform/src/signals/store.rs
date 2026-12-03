@@ -355,6 +355,18 @@ impl SignalStore {
         .await
     }
 
+    /// Link the requirement issue created from the signal (no document flow).
+    pub async fn link_issue(&self, id: i64, issue_iid: i64) -> Result<()> {
+        blocking(self.pool.clone(), move |c| {
+            c.execute(
+                "UPDATE signals SET issue_iid = ?2 WHERE id = ?1",
+                params![id, issue_iid],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn link_intent(&self, id: i64, flow_id: i64, issue_iid: i64) -> Result<()> {
         blocking(self.pool.clone(), move |c| {
             c.execute(

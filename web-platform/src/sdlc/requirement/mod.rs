@@ -10,8 +10,10 @@
 pub mod anchor;
 pub mod gitlab;
 pub mod inbox;
+pub mod intent;
 pub mod internal;
 pub mod runs;
+pub mod signal;
 pub mod context;
 pub mod detail;
 pub mod gates;
@@ -257,9 +259,10 @@ impl Track {
 }
 
 /// Requirement kind: feature request or defect (design §4.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
+    #[default]
     Feature,
     Bug,
 }

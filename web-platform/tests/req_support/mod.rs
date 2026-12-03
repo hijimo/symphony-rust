@@ -550,6 +550,9 @@ async fn update_issue(
         if let Some(d) = b["description"].as_str() {
             i.description = d.into();
         }
+        if let Some(t) = b["title"].as_str() {
+            i.title = t.into();
+        }
         if let Some(mid) = b.get("milestone_id").and_then(Value::as_u64) {
             i.milestone_id = (mid != 0).then_some(mid);
         }

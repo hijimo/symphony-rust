@@ -571,6 +571,152 @@ fn parse_sse_event(event: &str) -> Option<AiStreamChunk> {
     None
 }
 
+// ==================== Chat with tools (non-streaming) ====================
+
+/// A function call the model asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// JSON text as the model wrote it.
+    pub arguments: String,
+}
+
+/// One assistant turn of [`AiService::chat`].
+#[derive(Debug, Clone, Default)]
+pub struct ChatReply {
+    pub content: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+impl ChatReply {
+    /// The assistant message to append to the conversation.
+    pub fn message(&self) -> serde_json::Value {
+        let mut m = serde_json::json!({"role": "assistant", "content": self.content});
+        if !self.tool_calls.is_empty() {
+            m["tool_calls"] = serde_json::Value::Array(
+                self.tool_calls
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({"id": c.id, "type": "function",
+                            "function": {"name": c.name, "arguments": c.arguments}})
+                    })
+                    .collect(),
+            );
+        }
+        m
+    }
+}
+
+impl AiService {
+    fn endpoint(&self) -> (String, &'static str, String, Option<String>) {
+        let base = self.config.base_url.trim_end_matches('/');
+        if base.ends_with("/v1") {
+            (
+                format!("{base}/chat/completions"),
+                "Authorization",
+                format!("Bearer {}", self.config.api_key),
+                Some(self.config.model.clone()),
+            )
+        } else {
+            (
+                format!(
+                    "{base}/openai/deployments/{}/chat/completions?api-version=2024-10-21",
+                    self.config.model
+                ),
+                "api-key",
+                self.config.api_key.clone(),
+                None,
+            )
+        }
+    }
+
+    /// One non-streaming chat completion. `messages` are OpenAI chat
+    /// messages (system, user, assistant with `tool_calls`, tool); `tools`
+    /// are function definitions, empty for plain text.
+    pub async fn chat(
+        &self,
+        proxy_config: &EffectiveProxyConfig,
+        messages: &[serde_json::Value],
+        tools: &[serde_json::Value],
+    ) -> Result<ChatReply, String> {
+        let http = proxy_config
+            .apply_to_reqwest_builder(Client::builder())
+            .map_err(|e| format!("AI proxy config failed: {}", e))?;
+        let http = ai_client_builder(http)
+            .build()
+            .map_err(|e| format!("AI HTTP client build failed: {}", e))?;
+        let (url, header, value, model) = self.endpoint();
+        let mut body = serde_json::json!({"messages": messages, "stream": false});
+        if let Some(m) = model {
+            body["model"] = serde_json::json!(m);
+        }
+        let limit = TokenLimit::for_family(self.config.model_family, self.config.max_tokens);
+        if let Some(v) = limit.max_tokens {
+            body["max_tokens"] = serde_json::json!(v);
+        }
+        if let Some(v) = limit.max_completion_tokens {
+            body["max_completion_tokens"] = serde_json::json!(v);
+        }
+        if let Some(t) = SamplingOptions::for_family(self.config.model_family).temperature {
+            body["temperature"] = serde_json::json!(t);
+        }
+        if !tools.is_empty() {
+            body["tools"] = serde_json::Value::Array(tools.to_vec());
+            body["tool_choice"] = serde_json::json!("auto");
+        }
+        let send = http
+            .post(&url)
+            .header(header, &value)
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send();
+        let response = tokio::time::timeout(self.response_header_timeout, send)
+            .await
+            .map_err(|_| "AI 服务响应超时，请重试".to_string())?
+            .map_err(|e| format!("AI 服务请求失败: {e}"))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(format!(
+                "AI 服务返回错误 {status}: {}",
+                text.chars().take(200).collect::<String>()
+            ));
+        }
+        let v: serde_json::Value = tokio::time::timeout(Duration::from_secs(180), response.json())
+            .await
+            .map_err(|_| "AI 服务响应超时，请重试".to_string())?
+            .map_err(|e| format!("AI 服务返回无法解析：{e}"))?;
+        let message = &v["choices"][0]["message"];
+        if message.is_null() {
+            return Err("AI 服务没有返回内容".to_string());
+        }
+        let tool_calls = message["tool_calls"]
+            .as_array()
+            .map(|calls| {
+                calls
+                    .iter()
+                    .map(|c| ToolCall {
+                        id: c["id"].as_str().unwrap_or_default().to_string(),
+                        name: c["function"]["name"].as_str().unwrap_or_default().to_string(),
+                        arguments: match &c["function"]["arguments"] {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(ChatReply {
+            content: message["content"]
+                .as_str()
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty()),
+            tool_calls,
+        })
+    }
+}
+
 // ==================== Request/Response types ====================
 
 #[derive(Debug, Serialize)]
