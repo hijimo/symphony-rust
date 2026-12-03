@@ -955,6 +955,16 @@ impl Orchestrator {
             return None;
         }
         let user = self.token_user(flow).await?;
+        // Allow for clock skew between Symphony and GitLab.
+        let since = entry.started_at_utc - chrono::Duration::seconds(30);
+        // A person acted in Symphony (send back, cancel) during the run:
+        // web-platform made the change with the same token (decision 45).
+        if let Ok(records) = flow.approvals.records(&flow.project, iid).await {
+            if records.human_action_since(since) {
+                tracing::info!(issue_id, "label change during the run was made by a person in Symphony");
+                return None;
+            }
+        }
         let events = match flow.api.label_events(iid).await {
             Ok(e) => e,
             Err(e) => {
@@ -962,8 +972,6 @@ impl Orchestrator {
                 return None;
             }
         };
-        // Allow for clock skew between Symphony and GitLab.
-        let since = entry.started_at_utc - chrono::Duration::seconds(30);
         let by_agent = |label: &str| {
             events
                 .iter()

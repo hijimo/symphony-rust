@@ -10,7 +10,10 @@
 pub mod anchor;
 pub mod gitlab;
 pub mod internal;
+pub mod context;
+pub mod gates;
 pub mod store;
+pub mod template;
 
 use serde::{Deserialize, Serialize};
 

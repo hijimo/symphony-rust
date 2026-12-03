@@ -11,14 +11,27 @@ use super::{FlowApi, FlowError};
 /// Workpad marker that registers the integration branch (design §7.3).
 pub const INTEGRATION_MARKER: &str = "<!-- symphony:integration branch=";
 
-/// Symphony's own notices; they are not progress of the agent.
-const SYMPHONY_NOTICES: [&str; 6] = [
+/// Symphony's own notices; they are not progress of the agent. The last
+/// group is written by web-platform for people's actions (design §3.4,
+/// §3.5) and the inbox answers (§3.1).
+const SYMPHONY_NOTICES: [&str; 17] = [
     "<!-- symphony:failed",
     "<!-- symphony:illegal-transition",
     "<!-- symphony:discarded",
     "<!-- symphony:merge-check",
     super::approvals::APPROVAL_BLOCKED_MARKER,
     super::approvals::GATE_REVERTED_MARKER,
+    "<!-- symphony:approved",
+    "<!-- symphony:changes-requested",
+    "<!-- symphony:rejected",
+    "<!-- symphony:sent-back",
+    "<!-- symphony:cancelled",
+    "<!-- symphony:merge-confirmed",
+    "<!-- symphony:merge-sent-back",
+    "<!-- symphony:retry",
+    "<!-- symphony:answer",
+    "<!-- symphony:admission",
+    "<!-- symphony:branch-deleted",
 ];
 
 pub fn is_symphony_notice(body: &str) -> bool {

@@ -14,7 +14,8 @@ use crate::auth::middleware::{jwt_auth, require_admin};
 use crate::handlers::{
     admin_config, admin_users, ai_generate, alerts, auth, change_docs, concurrency, contributors,
     gate_approvers, internal_api, issue_mrs, issues, kanban, merge_requests, network_proxy, org_config, overview,
-    project_members, project_repos, project_service, project_workflow, projects, signals,
+    project_members, project_repos, project_service, project_workflow, projects, requirements,
+    signals,
     token_validation, user_profile,
 };
 use crate::AppState;
@@ -318,6 +319,55 @@ pub fn create_router_with_static_dir(state: AppState, static_dir: Option<PathBuf
         .route(
             "/api/projects/{id}/gate-approvers",
             get(gate_approvers::get_gate_approvers).put(gate_approvers::put_gate_approvers),
+        )
+        // Requirement flow carried by GitLab issues (harness refactor §3, §4).
+        .route(
+            "/api/projects/{id}/requirements/{iid}/review",
+            get(requirements::review),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/approve",
+            post(requirements::approve),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/request-changes",
+            post(requirements::request_changes),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/reject",
+            post(requirements::reject),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/accept-change",
+            post(requirements::accept_change),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/send-back",
+            post(requirements::send_back),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/cancel",
+            post(requirements::cancel),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/integration-branch",
+            delete(requirements::delete_integration_branch),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/merge-confirm",
+            post(requirements::merge_confirm),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/merge-send-back",
+            post(requirements::merge_send_back),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/retry",
+            post(requirements::retry),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/answer",
+            post(requirements::answer),
         )
         .route("/api/projects/{id}/changes/{iid}", get(change_docs::get))
         .route(

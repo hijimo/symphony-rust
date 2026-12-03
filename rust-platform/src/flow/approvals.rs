@@ -108,6 +108,18 @@ pub struct ApprovalRecords {
     /// Head SHAs a person confirmed in Merge Review (design §6.2 item 9).
     #[serde(default)]
     pub merge_confirmations: Vec<String>,
+    /// What people did in Symphony recently, newest first. web-platform
+    /// uses the project token too, so its label changes look like the
+    /// agent's in GitLab (decision 45).
+    #[serde(default)]
+    pub human_actions: Vec<HumanAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanAction {
+    pub kind: String,
+    /// RFC 3339.
+    pub at: String,
 }
 
 fn default_track() -> String {
@@ -133,6 +145,18 @@ impl ApprovalRecords {
         parts.extend(self.exempt.iter().map(|g| format!("{g}=exempt")));
         parts.sort();
         parts.join(",")
+    }
+
+    /// Whether a person acted on the issue in Symphony at or after `since`.
+    pub fn human_action_since(&self, since: chrono::DateTime<chrono::Utc>) -> bool {
+        self.human_actions.iter().any(|a| {
+            chrono::DateTime::parse_from_rfc3339(&a.at)
+                .or_else(|_| {
+                    chrono::NaiveDateTime::parse_from_str(&a.at, "%Y-%m-%d %H:%M:%S")
+                        .map(|t| t.and_utc().fixed_offset())
+                })
+                .is_ok_and(|t| t >= since)
+        })
     }
 
     /// Whether `user` may approve `gate`.
@@ -297,6 +321,22 @@ impl MemoryApprovalSource {
             approved_by: "approver".into(),
             approved_at: chrono::Utc::now().to_rfc3339(),
         });
+    }
+
+    /// A person's action in Symphony, now.
+    pub fn human_action(&self, iid: u64, kind: &str) {
+        let mut all = self.records.lock().unwrap_or_else(|p| p.into_inner());
+        let r = all.entry(iid).or_insert_with(|| ApprovalRecords {
+            track: default_track(),
+            ..ApprovalRecords::default()
+        });
+        r.human_actions.insert(
+            0,
+            HumanAction {
+                kind: kind.to_string(),
+                at: chrono::Utc::now().to_rfc3339(),
+            },
+        );
     }
 
     pub fn set(&self, iid: u64, records: ApprovalRecords) {

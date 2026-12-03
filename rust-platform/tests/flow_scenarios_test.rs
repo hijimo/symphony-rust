@@ -783,6 +783,33 @@ fn gated(approvals: Arc<MemoryApprovalSource>) -> Opts {
     }
 }
 
+/// web-platform changes labels with the same token as the agent: a
+/// send-back recorded by web-platform during the run is kept (design §3.5).
+#[tokio::test]
+async fn a_send_back_recorded_by_web_platform_during_a_run_is_kept() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    approved_issue(&api, &approvals, 76, "In Progress");
+    let h = start_opts(api.clone(), gated(approvals.clone()));
+    let recorder = approvals.clone();
+    h.script.push(
+        76,
+        Step::ends(RunOutcome::Finished).after(move |api| {
+            recorder.human_action(76, "sent_back");
+            api.edit_labels(76, &["doc:plan"], &["In Progress"]);
+        }),
+    );
+    h.until("run finished", |h| h.script.outcomes.lock().unwrap().len() == 1)
+        .await;
+    h.idle().await;
+    assert!(has(&api.labels(76), "doc:plan"), "{:?}", api.labels(76));
+    assert_eq!(h.store.load("76").failures(stage::StageGroup::Dev), 0);
+    assert!(!api
+        .note_bodies(76)
+        .iter()
+        .any(|n| n.contains("illegal-transition")));
+}
+
 #[tokio::test]
 async fn approved_issues_are_dispatched_and_ticking_criteria_keeps_the_approval() {
     let api = Arc::new(MemoryFlowApi::default());

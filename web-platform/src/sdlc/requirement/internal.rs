@@ -79,6 +79,16 @@ pub struct ApprovalRecords {
     pub gates: Vec<GateRecord>,
     pub approvers: BTreeMap<String, Vec<String>>,
     pub merge_confirmations: Vec<String>,
+    /// Recent actions people took in Symphony, newest first. rust-platform
+    /// uses them to tell a person's label change from the agent's: both
+    /// use the project token (decision 45).
+    pub human_actions: Vec<HumanAction>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HumanAction {
+    pub kind: String,
+    pub at: String,
 }
 
 /// Track of a requirement: Symphony's own issues are fast (decision 53),
@@ -120,12 +130,23 @@ pub async fn records(
         .into_iter()
         .map(|c| c.head_sha)
         .collect();
+    let mut human_actions: Vec<HumanAction> = store::events(&pool, project_id, iid)?
+        .into_iter()
+        .filter(|e| e.actor.is_some())
+        .map(|e| HumanAction {
+            kind: e.kind,
+            at: e.created_at,
+        })
+        .collect();
+    human_actions.reverse();
+    human_actions.truncate(20);
     Ok(ApprovalRecords {
         track: track.as_str().to_string(),
         exempt: track.exempt().iter().map(|g| g.as_str().to_string()).collect(),
         gates,
         approvers,
         merge_confirmations,
+        human_actions,
     })
 }
 
