@@ -473,13 +473,8 @@ fn build_flow_context(
             }
         }
     };
-    // Writable repositories whose default branch must be protected.
-    let mut repos: Vec<String> = service_config
-        .workspace_repos
-        .iter()
-        .filter(|r| r.mode == symphony_platform::config::repos::RepoMode::Write)
-        .map(|r| r.slug.clone())
-        .collect();
+    // Writable repositories (merge order: `merge_after` first).
+    let mut repos = merge_order(&service_config.workspace_repos);
     if repos.is_empty() {
         repos.push(
             service_config
@@ -503,9 +498,40 @@ fn build_flow_context(
             login_check_command: harness.login_check_command.clone(),
             login_check_env: symphony_platform::agent::harness_env::current_harness_env(&[]),
             fast_labels: service_config.gate.fast_labels.clone(),
+            protected_paths: {
+                let mut paths = FlowSettings::default().protected_paths;
+                paths.extend(service_config.gate.protected_paths.iter().cloned());
+                paths
+            },
             ..FlowSettings::default()
         },
     }))
+}
+
+/// Slugs of the writable repositories, each after the ones in its
+/// `merge_after` (design §6.2).
+fn merge_order(specs: &[symphony_platform::config::repos::RepoSpec]) -> Vec<String> {
+    let writable: Vec<_> = specs.iter().filter(|r| r.writable()).collect();
+    let mut placed: Vec<&str> = Vec::new();
+    let mut order = Vec::new();
+    while order.len() < writable.len() {
+        let next = writable.iter().find(|r| {
+            !placed.contains(&r.alias.as_str())
+                && r.merge_after.iter().all(|a| {
+                    placed.contains(&a.as_str()) || !writable.iter().any(|w| &w.alias == a)
+                })
+        });
+        // A cycle: keep the configured order for the rest.
+        let r = next.copied().unwrap_or_else(|| {
+            *writable
+                .iter()
+                .find(|r| !placed.contains(&r.alias.as_str()))
+                .expect("unplaced repository")
+        });
+        placed.push(&r.alias);
+        order.push(r.slug.clone());
+    }
+    order
 }
 
 fn build_platform_config(

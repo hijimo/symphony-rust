@@ -21,7 +21,8 @@ use super::retry::{compute_retry_delay, release_claim, schedule_retry, RetrySche
 use super::scheduler::{is_active_state, is_terminal_state};
 use super::Orchestrator;
 use crate::agent::runner::{AgentIssue, RunOutcome, RunReport};
-use crate::flow::approvals::{self, ApprovalSource, InvalidGate};
+use crate::flow::approvals::{self, ApprovalRecords, ApprovalSource, InvalidGate};
+use crate::flow::merger::{self, MergeDecision};
 use crate::flow::{fingerprint, FlowApi, FlowIssue, IssueStateStore, LabelAction};
 use crate::models::{normalize_state, CancelReason, CodexEventUpdate, Issue, RetryKind};
 use crate::stage::{Stage, StageGroup, LABEL_BLOCKED, LABEL_FAILED};
@@ -46,6 +47,8 @@ pub struct FlowSettings {
     pub fast_labels: Vec<String>,
     /// How long a branch protection check result is reused.
     pub protection_check_ttl: Duration,
+    /// Changed paths that send a final MR to Merge Review (design §6.2).
+    pub protected_paths: Vec<String>,
 }
 
 impl Default for FlowSettings {
@@ -59,6 +62,10 @@ impl Default for FlowSettings {
             login_check_env: Vec::new(),
             fast_labels: Vec::new(),
             protection_check_ttl: Duration::from_secs(300),
+            protected_paths: merger::DEFAULT_PROTECTED_PATHS
+                .iter()
+                .map(|p| p.to_string())
+                .collect(),
         }
     }
 }
@@ -106,6 +113,8 @@ pub struct Alert {
 pub(super) enum Admission {
     /// Start a harness run for this issue (state updated, e.g. Todo → In Progress).
     Run(Box<Issue>, Option<Stage>),
+    /// Merging: run the merger (design §6), no harness.
+    Merge(Box<FlowIssue>),
     /// Not dispatchable now; leave it alone until it changes.
     Skip(String),
     /// Temporarily impossible (GitLab trouble, paused); try again later.
@@ -226,7 +235,7 @@ impl Orchestrator {
 
         if stage == Stage::Merging {
             // The merger handles Merging; never a harness run.
-            return Admission::Skip("Merging is handled by the merger".into());
+            return Admission::Merge(Box::new(fresh));
         }
 
         // Approvals (design §3.4): labels alone never authorize a stage.
@@ -330,7 +339,7 @@ impl Orchestrator {
         flow: &FlowContext,
         issue: &FlowIssue,
         stage: Stage,
-    ) -> Result<(), Admission> {
+    ) -> Result<ApprovalRecords, Admission> {
         let issue_id = issue.iid.to_string();
         let Some(user) = self.token_user(flow).await else {
             return Err(Admission::Hold("token user unknown".into()));
@@ -371,7 +380,7 @@ impl Orchestrator {
         .map_err(|e| Admission::Hold(e.to_string()))?;
         if invalid.is_empty() {
             self.clear_alert(&issue_id, "approval_mismatch");
-            return Ok(());
+            return Ok(records);
         }
         self.on_invalid_gates(flow, issue, stage, &invalid).await;
         Err(Admission::Skip(format!("gates do not hold: {invalid:?}")))
@@ -489,6 +498,136 @@ impl Orchestrator {
             self.set_alert("", "branch_protection", message.clone());
             Err(message)
         }
+    }
+
+    /// The merger (design §6.2): mechanical checks, then merge at the
+    /// verified head SHA. Runs inside the event loop; no slot is used.
+    pub(super) async fn run_merger(&mut self, issue: FlowIssue) {
+        let Some(flow) = self.flow.clone() else {
+            return;
+        };
+        let iid = issue.iid;
+        let issue_id = iid.to_string();
+        // 1. Approvals still hold.
+        let records = match self.check_gates(&flow, &issue, Stage::Merging).await {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let decision = match merger::evaluate(
+            flow.api.as_ref(),
+            &issue,
+            &flow.repos,
+            &flow.settings.protected_paths,
+            &records.merge_confirmations,
+        )
+        .await
+        {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(iid, error = %e, "merge checks failed to run; trying again later");
+                return;
+            }
+        };
+        match decision {
+            MergeDecision::Wait(why) => tracing::info!(iid, why, "merger waits"),
+            MergeDecision::SendBack { item, reason } => {
+                self.merge_send_back(&flow, iid, item, &reason, &[]).await;
+            }
+            MergeDecision::Review { paths } => {
+                tracing::info!(iid, paths = ?paths, "protected paths changed; Merge Review");
+                if flow.api.set_stage(iid, Stage::MergeReview).await.is_ok() {
+                    let list: Vec<String> = paths.iter().map(|p| format!("- `{p}`")).collect();
+                    let _ = flow
+                        .api
+                        .comment(
+                            iid,
+                            &format!(
+                                "{} item=9 -->\n最终 MR 改动了受保护路径，需要项目 Maintainer 在收件箱确认后才能合并：\n{}",
+                                merger::MERGE_CHECK_MARKER,
+                                list.join("\n")
+                            ),
+                        )
+                        .await;
+                }
+            }
+            MergeDecision::Merge(mrs) => {
+                let mut merged: Vec<String> = Vec::new();
+                for m in &mrs {
+                    if let Err(e) = flow.api.merge(&m.project, m.iid, &m.sha).await {
+                        if merged.is_empty() && e.is_transient() {
+                            tracing::warn!(iid, error = %e, "merge failed; trying again later");
+                            return;
+                        }
+                        let reason = format!("合并 {} !{} 失败：{e}", m.project, m.iid);
+                        self.merge_send_back(&flow, iid, 10, &reason, &merged).await;
+                        return;
+                    }
+                    merged.push(format!("{} !{} @ {}", m.project, m.iid, m.sha));
+                    tracing::info!(iid, project = %m.project, mr = m.iid, sha = %m.sha, "merged final MR");
+                }
+                let links: Vec<String> = mrs
+                    .iter()
+                    .map(|m| format!("- {} ({} @ `{}`)", m.web_url, m.project, m.sha))
+                    .collect();
+                let _ = flow
+                    .api
+                    .comment(
+                        iid,
+                        &format!(
+                            "<!-- symphony:merged -->\nSymphony 已合并最终 MR：\n{}",
+                            links.join("\n")
+                        ),
+                    )
+                    .await;
+                match flow.api.issue(iid).await {
+                    Ok(i) if !i.closed => {
+                        if let Err(e) = flow.api.close_issue(iid).await {
+                            tracing::warn!(iid, error = %e, "closing the issue after merge failed");
+                        }
+                    }
+                    _ => {}
+                }
+                flow.store.update(&issue_id, |r| r.reset_failures());
+            }
+        }
+    }
+
+    /// Merge check failed: back to In Progress, comment, count (design §6.2).
+    async fn merge_send_back(
+        &mut self,
+        flow: &FlowContext,
+        iid: u64,
+        item: u8,
+        reason: &str,
+        merged: &[String],
+    ) {
+        tracing::warn!(iid, item, reason, "merge check failed; back to In Progress");
+        if let Err(e) = flow.api.set_stage(iid, Stage::InProgress).await {
+            tracing::warn!(iid, error = %e, "moving back to In Progress failed");
+            return;
+        }
+        let merged_note = if merged.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n已经合并、保留不动的：\n- {}", merged.join("\n- "))
+        };
+        let _ = flow
+            .api
+            .comment(
+                iid,
+                &format!(
+                    "{} item={item} -->\n合并器没有合并：{reason}{merged_note}\n\n已退回 In Progress，处理后重新提交并改为 Merging。",
+                    merger::MERGE_CHECK_MARKER
+                ),
+            )
+            .await;
+        self.count_failure(
+            flow,
+            &iid.to_string(),
+            StageGroup::Dev,
+            &format!("merge check {item}: {reason}"),
+        )
+        .await;
     }
 
     /// Put `symphony/failed` on the issue with a comment (design §3.1, §5.6).

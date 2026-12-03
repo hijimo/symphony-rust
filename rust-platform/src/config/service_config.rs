@@ -110,6 +110,9 @@ pub struct GateConfig {
     pub enforce: bool,
     /// Labels that waive G1–G3 when a G3 approver adds them (`hotfix`).
     pub fast_labels: Vec<String>,
+    /// Paths (besides the defaults) whose change needs Merge Review:
+    /// verification entry point, coverage configuration (design §6.2).
+    pub protected_paths: Vec<String>,
 }
 
 impl Default for GateConfig {
@@ -117,6 +120,7 @@ impl Default for GateConfig {
         Self {
             enforce: true,
             fast_labels: Vec::new(),
+            protected_paths: Vec::new(),
         }
     }
 }
@@ -374,6 +378,11 @@ impl ServiceConfig {
                 _ => true,
             },
             fast_labels: get_string_list_or_default(&gate_section, "fast_labels", Vec::new()),
+            protected_paths: get_string_list_or_default(
+                &gate_section,
+                "protected_paths",
+                Vec::new(),
+            ),
         };
         if !gate.enforce {
             tracing::warn!("gate.enforce is false: approvals are NOT checked before dispatch");
@@ -893,11 +902,12 @@ mod tests {
 
     #[test]
     fn test_gate_section() {
-        let content = "---\ntracker:\n  kind: gitlab\n  api_key: k\n  project_slug: a/b\ngate:\n  enforce: false\n  fast_labels: [hotfix]\n---\np\n";
+        let content = "---\ntracker:\n  kind: gitlab\n  api_key: k\n  project_slug: a/b\ngate:\n  enforce: false\n  fast_labels: [hotfix]\n  protected_paths: [scripts/verify.sh]\n---\np\n";
         let workflow = parse_workflow(content).unwrap();
         let config = ServiceConfig::from_workflow(&workflow, Path::new("/tmp")).unwrap();
         assert!(!config.gate.enforce);
         assert_eq!(config.gate.fast_labels, vec!["hotfix"]);
+        assert_eq!(config.gate.protected_paths, vec!["scripts/verify.sh"]);
     }
 
     #[test]

@@ -317,12 +317,11 @@ async fn todo_is_moved_to_in_progress_and_dispatched_as_development() {
 }
 
 #[tokio::test]
-async fn blocked_failed_waiting_and_merging_issues_get_no_harness_run() {
+async fn blocked_failed_and_waiting_issues_get_no_harness_run() {
     let api = Arc::new(MemoryFlowApi::default());
     api.add_issue(2, "d", &["In Progress", LABEL_BLOCKED]);
     api.add_issue(3, "d", &["doc:spec", LABEL_FAILED]);
     api.add_issue(4, "d", &["doc:spec-review"]);
-    api.add_issue(5, "d", &["Merging"]);
     let h = start(api.clone(), settings(), 5);
     h.tick().await;
     h.idle().await;
@@ -1115,4 +1114,328 @@ async fn a_comment_by_a_person_answers_a_blocked_question() {
     assert!(has(&api.labels(93), LABEL_BLOCKED));
     assert!(has(&api.labels(94), LABEL_BLOCKED));
     assert_eq!(h.script.launches_of(93) + h.script.launches_of(94), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Merger (design §6.2, scenarios 14–16)
+// ---------------------------------------------------------------------------
+
+use symphony_platform::flow::{Commit, MergeRequest, Pipeline};
+
+const SPEC_WITH_IMPACT: &str = "<!-- symphony:spec -->\n## 方案\n异步导出\n## 架构影响\n- [ ] docs/architecture.md §5 构建块：新增 exporter\n";
+
+fn final_mr(project: &str, iid: u64, issue: u64, sha: &str) -> MergeRequest {
+    MergeRequest {
+        project: project.into(),
+        iid,
+        source_branch: format!("integration/{issue}-export"),
+        target_branch: "main".into(),
+        state: "opened".into(),
+        draft: false,
+        has_conflicts: false,
+        sha: sha.into(),
+        description: format!(
+            "Tasks: #{}\n<!-- symphony:verify sha={sha} result=pass -->\nCloses #{issue}",
+            issue + 100
+        ),
+        web_url: format!("https://gitlab.example/{project}/-/merge_requests/{iid}"),
+        head_pipeline: Some(Pipeline {
+            sha: sha.into(),
+            status: "success".into(),
+        }),
+    }
+}
+
+fn repo_with(mr: MergeRequest) -> MemoryRepo {
+    let mut repo = MemoryRepo {
+        default_branch: "main".into(),
+        protected: Some(ProtectedBranch {
+            push_access_levels: vec![40],
+        }),
+        ..MemoryRepo::default()
+    };
+    repo.commits.insert(
+        mr.iid,
+        vec![
+            Commit {
+                sha: "t1".into(),
+                message: "test: export\n\nSymphony-Test: 201".into(),
+            },
+            Commit {
+                sha: "c1".into(),
+                message: "feat: export".into(),
+            },
+        ],
+    );
+    repo.commit_files
+        .insert("t1".into(), vec!["tests/export.rs".into()]);
+    repo.commit_files.insert(
+        "c1".into(),
+        vec!["src/export.rs".into(), "docs/architecture.md".into()],
+    );
+    repo.mr_files.insert(
+        mr.iid,
+        vec![
+            "docs/architecture.md".into(),
+            "src/export.rs".into(),
+            "tests/export.rs".into(),
+        ],
+    );
+    repo.merge_requests.push(mr);
+    repo
+}
+
+/// Issue in Merging with approvals, closed child Task and a final MR.
+fn merging_issue(api: &MemoryFlowApi, approvals: &MemoryApprovalSource, iid: u64, repos: &[&str]) {
+    api.add_issue(iid, INTENT, &["Merging"]);
+    api.post_note(iid, SPEC_WITH_IMPACT);
+    api.post_note(iid, TASKS);
+    api.post_note(
+        iid,
+        &format!("## Codex Workpad\n<!-- symphony:integration branch=integration/{iid}-export -->"),
+    );
+    let child = ChildTask {
+        iid: iid + 100,
+        title: "导出接口".into(),
+        closed: true,
+    };
+    api.lock().children.insert(iid, vec![child.clone()]);
+    approvals.approve(iid, stage::Gate::G1, INTENT);
+    approvals.approve(iid, stage::Gate::G2, SPEC_WITH_IMPACT);
+    approvals.approve(
+        iid,
+        stage::Gate::G3,
+        &symphony_platform::flow::approvals::g3_anchor(TASKS, &[child]),
+    );
+    for (n, project) in repos.iter().enumerate() {
+        api.add_repo(
+            project,
+            repo_with(final_mr(
+                project,
+                3 + n as u64,
+                iid,
+                &format!("head{iid}{n}abcdef"),
+            )),
+        );
+    }
+}
+
+fn merger_opts(approvals: Arc<MemoryApprovalSource>, repos: &[&str]) -> Opts {
+    Opts {
+        approvals,
+        repos: repos.iter().map(|r| r.to_string()).collect(),
+        ..Opts::default()
+    }
+}
+
+fn merged(api: &MemoryFlowApi, project: &str) -> Vec<(u64, String)> {
+    api.lock().repos[project].merged.clone()
+}
+
+#[tokio::test]
+async fn the_merger_merges_at_the_verified_head_and_closes_the_issue() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    merging_issue(&api, &approvals, 300, &["acme/app"]);
+    let h = start_opts(api.clone(), merger_opts(approvals, &["acme/app"]));
+    h.until("merged", |h| !merged(&h.api, "acme/app").is_empty())
+        .await;
+    assert_eq!(
+        merged(&api, "acme/app"),
+        vec![(3, "head3000abcdef".to_string())]
+    );
+    h.until("closed", |h| h.api.lock().issues[&300].closed)
+        .await;
+    assert!(api
+        .note_bodies(300)
+        .iter()
+        .any(|n| n.contains("<!-- symphony:merged -->")));
+    assert!(h.script.launches().is_empty(), "no harness run for Merging");
+}
+
+/// Scenario 14: a later commit changed a file the test commit wrote.
+#[tokio::test]
+async fn tampered_tests_send_the_issue_back_and_count() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    merging_issue(&api, &approvals, 301, &["acme/app"]);
+    {
+        let mut s = api.lock();
+        let repo = s.repos.get_mut("acme/app").unwrap();
+        repo.commits.get_mut(&3).unwrap().push(Commit {
+            sha: "c2".into(),
+            message: "fix: make the test pass".into(),
+        });
+        repo.commit_files
+            .insert("c2".into(), vec!["tests/export.rs".into()]);
+    }
+    let h = start_opts(api.clone(), merger_opts(approvals, &["acme/app"]));
+    h.until("sent back", |h| has(&h.api.labels(301), "In Progress"))
+        .await;
+    assert!(merged(&api, "acme/app").is_empty());
+    assert!(!has(&api.labels(301), "Merging"));
+    assert!(api.note_bodies(301).iter().any(|n| n
+        .contains("<!-- symphony:merge-check item=6 -->")
+        && n.contains("tests/export.rs")));
+    assert_eq!(h.store.load("301").failures(stage::StageGroup::Dev), 1);
+}
+
+/// Scenario 15: the final MR changes AGENTS.md.
+#[tokio::test]
+async fn protected_paths_go_to_merge_review_until_a_person_confirms() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    merging_issue(&api, &approvals, 302, &["acme/app"]);
+    api.lock()
+        .repos
+        .get_mut("acme/app")
+        .unwrap()
+        .mr_files
+        .get_mut(&3)
+        .unwrap()
+        .push("AGENTS.md".into());
+    let h = start_opts(api.clone(), merger_opts(approvals.clone(), &["acme/app"]));
+    h.until("merge review", |h| has(&h.api.labels(302), "Merge Review"))
+        .await;
+    assert!(merged(&api, "acme/app").is_empty());
+    assert_eq!(h.store.load("302").failures(stage::StageGroup::Dev), 0);
+    // The Maintainer confirms in the inbox: web-platform records the head
+    // and moves the issue back to Merging.
+    {
+        let mut all = approvals.records.lock().unwrap();
+        all.get_mut(&302)
+            .unwrap()
+            .merge_confirmations
+            .push("head3020abcdef".into());
+    }
+    api.act_as("maintainer", |api| {
+        api.edit_labels(302, &["Merging"], &["Merge Review"])
+    });
+    h.tick().await;
+    h.until("merged", |h| !merged(&h.api, "acme/app").is_empty())
+        .await;
+}
+
+/// Scenario 16: the final MR is behind the default branch.
+#[tokio::test]
+async fn a_final_mr_behind_the_default_branch_is_sent_back() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    merging_issue(&api, &approvals, 303, &["acme/app"]);
+    api.lock()
+        .repos
+        .get_mut("acme/app")
+        .unwrap()
+        .behind
+        .insert(3, 2);
+    let h = start_opts(api.clone(), merger_opts(approvals, &["acme/app"]));
+    h.until("sent back", |h| has(&h.api.labels(303), "In Progress"))
+        .await;
+    assert!(api
+        .note_bodies(303)
+        .iter()
+        .any(|n| n.contains("item=3") && n.contains("需要同步默认分支")));
+}
+
+#[tokio::test]
+async fn the_merger_waits_for_a_running_pipeline() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    merging_issue(&api, &approvals, 304, &["acme/app"]);
+    let set_pipeline = |status: &str| {
+        let mut s = api.lock();
+        s.repos.get_mut("acme/app").unwrap().merge_requests[0]
+            .head_pipeline
+            .as_mut()
+            .unwrap()
+            .status = status.into();
+    };
+    set_pipeline("running");
+    let h = start_opts(api.clone(), merger_opts(approvals, &["acme/app"]));
+    h.tick().await;
+    h.idle().await;
+    assert!(merged(&api, "acme/app").is_empty());
+    assert!(has(&api.labels(304), "Merging"));
+    set_pipeline("success");
+    h.tick().await;
+    h.until("merged", |h| !merged(&h.api, "acme/app").is_empty())
+        .await;
+}
+
+#[tokio::test]
+async fn evidence_tasks_and_architecture_impact_are_checked() {
+    type Breaker = fn(&MemoryFlowApi, u64, &str);
+    let cases: [(u64, &str, &str, Breaker); 3] = [
+        // Evidence for an older head.
+        (305, "acme/a", "4", |api, iid, repo| {
+            api.lock().repos.get_mut(repo).unwrap().merge_requests[0].description =
+                format!("<!-- symphony:verify sha=0ldsha1 result=pass -->\nCloses #{iid}");
+        }),
+        // An open child Task.
+        (306, "acme/b", "7", |api, iid, _| {
+            api.lock().children.get_mut(&iid).unwrap()[0].closed = false;
+        }),
+        // The architecture document was not changed.
+        (307, "acme/c", "8", |api, _, repo| {
+            api.lock()
+                .repos
+                .get_mut(repo)
+                .unwrap()
+                .mr_files
+                .insert(3, vec!["src/export.rs".into(), "tests/export.rs".into()]);
+        }),
+    ];
+    for (iid, repo, item, breaker) in cases {
+        let api = Arc::new(MemoryFlowApi::default());
+        let approvals = Arc::new(MemoryApprovalSource::default());
+        merging_issue(&api, &approvals, iid, &[repo]);
+        breaker(&api, iid, repo);
+        let h = start_opts(api.clone(), merger_opts(approvals, &[repo]));
+        h.until("sent back", |h| has(&h.api.labels(iid), "In Progress"))
+            .await;
+        assert!(
+            api.note_bodies(iid)
+                .iter()
+                .any(|n| n.contains(&format!("item={item} -->"))),
+            "{iid}: {:?}",
+            api.note_bodies(iid)
+        );
+        assert!(merged(&api, repo).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_failed_merge_in_one_repository_keeps_the_merged_ones() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    merging_issue(&api, &approvals, 308, &["acme/be", "acme/fe"]);
+    api.lock()
+        .repos
+        .get_mut("acme/fe")
+        .unwrap()
+        .fail_merge
+        .push(4);
+    let h = start_opts(api.clone(), merger_opts(approvals, &["acme/be", "acme/fe"]));
+    h.until("sent back", |h| has(&h.api.labels(308), "In Progress"))
+        .await;
+    assert_eq!(merged(&api, "acme/be").len(), 1);
+    assert!(merged(&api, "acme/fe").is_empty());
+    assert!(api
+        .note_bodies(308)
+        .iter()
+        .any(|n| n.contains("已经合并、保留不动的") && n.contains("acme/be !3")));
+    assert!(!api.lock().issues[&308].closed);
+}
+
+#[tokio::test]
+async fn approvals_that_changed_block_the_merge() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    merging_issue(&api, &approvals, 309, &["acme/app"]);
+    api.lock().issues.get_mut(&309).unwrap().description = "changed".into();
+    let h = start_opts(api.clone(), merger_opts(approvals, &["acme/app"]));
+    h.until("blocked", |h| has(&h.api.labels(309), LABEL_BLOCKED))
+        .await;
+    assert!(merged(&api, "acme/app").is_empty());
+    assert!(has(&api.labels(309), "Merging"));
 }

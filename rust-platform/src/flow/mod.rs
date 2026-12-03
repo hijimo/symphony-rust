@@ -9,6 +9,7 @@ pub mod approvals;
 pub mod fingerprint;
 pub mod gitlab;
 pub mod memory;
+pub mod merger;
 pub mod state_store;
 
 use async_trait::async_trait;

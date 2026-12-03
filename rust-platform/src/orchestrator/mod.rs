@@ -587,6 +587,22 @@ impl Orchestrator {
 
         sort_for_dispatch(&mut issues);
         if self.flow.is_some() {
+            // The merger needs no slot: handle Merging issues first.
+            let (merging, rest): (Vec<Issue>, Vec<Issue>) = issues.into_iter().partition(|i| {
+                crate::stage::Stage::parse(&i.state) == Some(crate::stage::Stage::Merging)
+            });
+            for issue in merging {
+                if self.state.running.contains_key(&issue.id)
+                    || self.state.claimed.contains(&issue.id)
+                {
+                    continue;
+                }
+                match self.admit(&issue).await {
+                    flow::Admission::Merge(fresh) => self.run_merger(*fresh).await,
+                    other => tracing::debug!(issue_id = %issue.id, ?other, "merger skipped"),
+                }
+            }
+            issues = rest;
             // Earlier stages first (design §5.7); stable, so priority and
             // age still order issues of the same stage.
             issues.sort_by_key(|i| {
@@ -637,6 +653,10 @@ impl Orchestrator {
             // Requirement-flow admission (design §3.1, §3.4).
             let (issue, stage) = match self.admit(&issue).await {
                 flow::Admission::Run(issue, stage) => (*issue, stage),
+                flow::Admission::Merge(fresh) => {
+                    self.run_merger(*fresh).await;
+                    continue;
+                }
                 flow::Admission::Skip(why) | flow::Admission::Hold(why) => {
                     tracing::debug!(issue_id = %issue.id, why, "not dispatching");
                     continue;
@@ -1008,6 +1028,10 @@ impl Orchestrator {
         match self.admit(&issue).await {
             flow::Admission::Run(issue, stage) => {
                 self.spawn_worker_with_attempt(*issue, Some(entry.attempt), stage);
+            }
+            flow::Admission::Merge(fresh) => {
+                release_claim(&mut self.state, issue_id);
+                self.run_merger(*fresh).await;
             }
             flow::Admission::Skip(why) => {
                 tracing::info!(issue_id, why, "retry not dispatched; releasing claim");
