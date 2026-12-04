@@ -3,7 +3,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use super::anchor::{self, SPEC_MARKER, TASKS_MARKER, WORKPAD_MARKER};
+use super::anchor::{self, MERGE_CHECK_MARKER, SPEC_MARKER, TASKS_MARKER, WORKPAD_MARKER};
 use super::context::Ctx;
 use super::gitlab::{IssueQuery, MergeRequest, Milestone, TaskNode};
 use super::{gates, has_label, internal, runs, store, Kind, Stage, Track};
@@ -122,6 +122,9 @@ pub struct Detail {
     pub spec: Option<String>,
     pub task_list: Option<String>,
     pub workpad: Option<String>,
+    /// Latest merger comment (`<!-- symphony:merge-check item=N -->`); in
+    /// Merge Review it lists the protected paths touched (§4.1).
+    pub merge_check: Option<String>,
     pub tasks: Vec<TaskNode>,
     pub merge_requests: Vec<MrRow>,
     pub integration_branch: Option<Branch>,
@@ -221,6 +224,7 @@ pub async fn detail(ctx: &Ctx, iid: u64) -> Result<Detail> {
         spec: anchor::marked_note(&notes, SPEC_MARKER).map(|n| n.body.clone()),
         task_list: anchor::marked_note(&notes, TASKS_MARKER).map(|n| n.body.clone()),
         workpad: anchor::latest_note(&notes, WORKPAD_MARKER).map(|n| n.body.clone()),
+        merge_check: anchor::latest_note(&notes, MERGE_CHECK_MARKER).map(|n| n.body.clone()),
         runs: runs::list(&pool, ctx.project.id, iid, 20)?,
         credit_total: runs::credit_total(&pool, ctx.project.id, iid)?,
         approvals: store::approval_history(&pool, ctx.project.id, iid)?,

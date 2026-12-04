@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { ThemeProvider } from '@mui/material/styles';
@@ -92,6 +92,30 @@ describe('RequirementDetailPage', () => {
     expect(await screen.findByTestId('merge-review')).toHaveTextContent('abcdef123456');
     await userEvent.click(screen.getByRole('button', { name: '确认合并' }));
     await waitFor(() => expect(calls[0]).toEqual({ path: 'merge-confirm', body: { heads: ['abcdef1234567890'] } }));
+  });
+
+  it('Merge Review shows the protected paths the merger found and links the diff', async () => {
+    detail = makeDetail({
+      stage: 'merge_review',
+      currentRun: null,
+      mergeCheck: '<!-- symphony:merge-check item=9 -->\n最终 MR 改动了受保护路径：\n- `scripts/verify.sh`',
+    });
+    renderPage();
+    const panel = await screen.findByTestId('merge-review');
+    expect(panel).toHaveTextContent('scripts/verify.sh');
+    expect(panel).not.toHaveTextContent('symphony:merge-check');
+    expect(within(panel).getByRole('link', { name: '查看 diff' })).toHaveAttribute(
+      'href',
+      'http://gitlab.local/team/app/-/merge_requests/9/diffs',
+    );
+  });
+
+  it('a merged requirement reads as done although the Merging label stays', async () => {
+    // Done is the closed issue (design §3.1); the merger leaves the label.
+    detail = makeDetail({ state: 'closed', stage: 'merging', labels: ['Merging', 'track:full'], currentRun: null });
+    renderPage();
+    expect(await screen.findByText('已完成')).toBeInTheDocument();
+    expect(screen.queryByText('合并中')).not.toBeInTheDocument();
   });
 
   it('answers the agent and retries failed requirements', async () => {

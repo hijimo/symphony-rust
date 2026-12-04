@@ -126,7 +126,7 @@ export default function RequirementDetailPage() {
           <Typography variant="h6" sx={{ fontWeight: 600 }}>
             #{detail.iid} {detail.title}
           </Typography>
-          <StageChip stage={detail.stage} blocked={detail.blocked} failed={detail.failed} />
+          {open && <StageChip stage={detail.stage} blocked={detail.blocked} failed={detail.failed} />}
           {detail.cancelled && <Chip size="small" label="已取消" />}
           {!open && !detail.cancelled && <Chip size="small" color="success" label="已完成" />}
           <Chip size="small" variant="outlined" label={TRACK_LABEL[detail.track] ?? detail.track} />
@@ -205,8 +205,14 @@ export default function RequirementDetailPage() {
             <Typography key={m.iid} variant="body2">
               <Link href={m.webUrl} target="_blank" rel="noreferrer">!{m.iid} {m.title}</Link>
               {m.sha && <code style={{ marginLeft: 8 }}>{m.sha.slice(0, 12)}</code>}
+              <Link href={`${m.webUrl}/diffs`} target="_blank" rel="noreferrer" sx={{ ml: 1 }}>查看 diff</Link>
             </Typography>
           ))}
+          {detail.mergeCheck && (
+            <Box sx={{ bgcolor: '#f3f3fe', borderRadius: 1, mt: 1 }}>
+              <MarkdownPreview content={detail.mergeCheck} />
+            </Box>
+          )}
           <Box sx={{ display: 'flex', gap: 1, mt: 1 }}>
             <Button
               variant="contained"

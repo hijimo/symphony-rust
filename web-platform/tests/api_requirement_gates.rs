@@ -457,6 +457,29 @@ async fn merge_review_is_confirmed_by_a_maintainer_per_head() {
 }
 
 #[tokio::test]
+async fn merge_review_detail_shows_why_the_merger_stopped() {
+    // Design §4.1: the Merge Review entry shows the protected paths touched.
+    let app = ReqApp::new().await;
+    let (iid, _, _) = developing(&app, "Merge Review");
+    app.gitlab.add_note(
+        iid,
+        TOKEN_USER,
+        "<!-- symphony:merge-check item=3 -->\n需要同步默认分支",
+    );
+    app.gitlab.add_note(
+        iid,
+        TOKEN_USER,
+        "<!-- symphony:merge-check item=9 -->\n最终 MR 改动了受保护路径：\n- `AGENTS.md`",
+    );
+    let (_, d) = app.get(&app.req(&format!("/{iid}"))).await;
+    let check = d["data"]["mergeCheck"].as_str().unwrap_or_default();
+    assert!(
+        check.contains("item=9") && check.contains("`AGENTS.md`"),
+        "{d}"
+    );
+}
+
+#[tokio::test]
 async fn merge_review_can_be_sent_back_to_development() {
     let app = ReqApp::new().await;
     let (iid, _, _) = developing(&app, "Merge Review");

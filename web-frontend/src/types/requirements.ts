@@ -109,6 +109,8 @@ export interface RequirementDetail {
   spec: string | null;
   taskList: string | null;
   workpad: string | null;
+  /** Latest merger comment; in Merge Review it lists the protected paths. */
+  mergeCheck?: string | null;
   tasks: TaskNode[];
   mergeRequests: MergeRequestRow[];
   integrationBranch: { name: string; exists: boolean; behindBy: number | null } | null;
