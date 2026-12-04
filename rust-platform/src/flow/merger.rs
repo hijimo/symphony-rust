@@ -63,9 +63,11 @@ pub fn sha_matches(claimed: &str, head: &str) -> bool {
 
 fn is_test_commit(c: &Commit) -> bool {
     c.message.lines().any(|l| {
+        // `get` instead of slicing: a non-ASCII line has no char boundary
+        // at the key's byte length.
         let l = l.trim();
-        l.len() > TEST_TRAILER.len()
-            && l[..TEST_TRAILER.len()].eq_ignore_ascii_case(TEST_TRAILER)
+        l.get(..TEST_TRAILER.len())
+            .is_some_and(|key| key.eq_ignore_ascii_case(TEST_TRAILER))
             && !l[TEST_TRAILER.len()..].trim().is_empty()
     })
 }
@@ -441,6 +443,26 @@ mod tests {
             vec!["tests/export.rs".to_string(), "src/export.rs".to_string()],
         ));
         assert_eq!(tampered_test_files(&bad), vec!["tests/export.rs"]);
+    }
+
+    #[test]
+    fn non_ascii_commit_lines_are_not_trailers() {
+        // Found on real GitLab: a Chinese body line longer than the trailer
+        // key has no char boundary at its byte length.
+        let commits = vec![
+            (
+                commit(
+                    "1",
+                    "docs(onboarding): 起草\n\n（构建、测试命令及标准验证入口）。未改业务代码、构建脚本和 CI。",
+                ),
+                vec!["tests/a.py".to_string()],
+            ),
+            (
+                commit("2", "测试：Symphony-Test: 3"),
+                vec!["tests/a.py".to_string()],
+            ),
+        ];
+        assert!(tampered_test_files(&commits).is_empty());
     }
 
     #[test]
