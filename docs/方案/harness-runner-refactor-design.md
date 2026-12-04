@@ -564,14 +564,17 @@ spec 和 plan 阶段：
 | 2 | MR 是 open、非 draft、没有冲突 | 回到 In Progress，评论原因 |
 | 3 | MR 源分支包含默认分支的最新提交（落后提交数为 0） | 回到 In Progress，评论"需要同步默认分支" |
 | 4 | MR 描述中有验证证据块 `<!-- symphony:verify sha=... result=pass -->`，sha 等于 MR 当前 head | 回到 In Progress |
-| 5 | 该 sha 有 pipeline 时，状态为 success；运行中则等待。没有 pipeline 时跳过 | 失败时回到 In Progress |
+| 5 | 该 sha 有 pipeline 时，状态为 success；运行中则等待。没有 pipeline 时跳过 | 失败时回到 In Progress；没有 runner 时加 `symphony/blocked` |
 | 6 | 测试未被篡改：带 `Symphony-Test: <task-iid>` trailer 的提交所改动的测试文件，没有被之后不带该 trailer 的提交修改 | 回到 In Progress，失败计数加 1 |
 | 7 | 子 Task 全部关闭 | 回到 In Progress |
 | 8 | 有 spec 且"架构影响"不是"无"时，清单中列出的每个文件路径都出现在 MR 的改动里 | 回到 In Progress |
 | 9 | diff 没有触及受保护路径 | 进入 Merge Review，由人确认 |
 
 - 第 4 项的 sha 可以是完整 sha，也可以是不少于 7 位的前缀。
-- 第 5 项：`success`、`skipped`、`manual` 视为通过；`failed`、`canceled` 退回；其他状态（`running`、`pending` 等）或 head 的 pipeline 尚未出现时等待，下次轮询再查。
+- 第 5 项：`success`、`skipped`、`manual` 视为通过；`failed`、`canceled` 退回；其他状态（`running`、`pending` 等）时等待，下次轮询再查。
+  - 项目从没有过 pipeline（MR 没有 `head_pipeline`）时跳过。
+  - GitLab 在 head 没有自己的 pipeline 时（CI 配置被删除、`[skip ci]`），仍把旧提交的 pipeline 报为 `head_pipeline`。这时按 head 的完整 sha 查 pipeline；查不到时等待 10 分钟（`FlowSettings.pipeline_grace`），之后视为没有 pipeline，跳过本项（决策 65）。
+  - pipeline 失败、且有 job 的 `failure_reason` 为 `stuck_pending_no_matching_runners`（GitLab 上没有能运行它的 runner）时，agent 无法修复：合并器评论 `<!-- symphony:merge-check item=5 -->`，列出两种处理（删除 CI 配置，或配置 runner 后重新运行 pipeline），加 `symphony/blocked`，不退回、不计失败。收件箱和需求详情页显示这条评论；处理后在 Symphony 回答，去掉 `symphony/blocked`，合并器重新检查（决策 65）。
 - 第 6 项：trailer 的键不区分大小写。测试 subagent 后续带 trailer 的提交可以继续修改这些测试文件。
 - 第 8 项：取"架构影响"一节中每个列表项开头的路径（可以用反引号括起），截掉 `§`、`：` 之后的说明；该节写"无"时跳过。
 - **受保护路径**默认包括：`AGENTS.md`（任何目录下）、`AGENTS.override.md`、`.kiro/**`、`.gitlab-ci.yml`、`.github/workflows/**`。项目设置中的验证入口文件和覆盖率配置通过 WORKFLOW 的 `gate.protected_paths` 追加。规则：`dir/**` 匹配目录下所有文件，不含 `/` 的文件名匹配任何目录下的同名文件，其余精确匹配。
@@ -960,6 +963,7 @@ P1 中实测的结论见附录 C.8：
 | 62 | 告警信号生成的需求使用缺陷模板，"证据"一节插在"现象"之后；LLM 起草的内容不完整时停在 Intent，由人补全后提交 | 4.1 |
 | 63 | 提醒通过已有的通知渠道发出，每个需求在同一等待状态下只提醒一次；`gate.reminder_days` 是 web-platform 的系统配置 | 3.6 |
 | 64 | P4 只新增，不删除：GitHub、Gitea 项目继续使用文档流程，旧代码在 P5 删除 | 10.2 |
+| 65 | 没有 runner 导致 pipeline 失败时，合并器加 `symphony/blocked` 并说明两种处理，由开发者决定删除 CI 配置还是配置 runner，不退回开发、不计失败；head 没有自己的 pipeline 时等待 10 分钟后跳过第 5 项。备选：按失败退回（agent 修不了，会反复失败到 `symphony/failed`）；pending 期间按 runner 列表提前判断（`projects/:id/runners` 是否包含实例级 runner 无法在没有 runner 的实例上核实，误判会挡住正常的 pipeline） | 6.2 |
 
 ## 附录 B：已知并接受的风险
 
@@ -1253,11 +1257,13 @@ P4 只新增，不删除旧代码（决策 64）。新流程只对 GitLab 项目
 - 需求 issue 都用项目 token 创建，列表和详情页把 token 账户显示为提出人。现在显示在 Symphony 中提交需求的人（`the_submitter_is_shown_as_author_not_the_token_account`）。
 - Merge Review 面板没有显示受保护路径（4.1 节要求）。现在显示合并器最近一条 `merge-check` 评论，并给出每个最终 MR 的 diff 链接（`merge_review_detail_shows_why_the_merger_stopped`）。
 - 已合并的需求保留 `Merging` label（Done 就是 issue 关闭），详情页同时显示"合并中"和"已完成"。issue 关闭后不再显示阶段。
-- 修复后：`cargo test --workspace --no-fail-fast` 87 个测试目标，1570 个通过（新增 3 个），1 个失败（仍是基线中的 `partial_clone_checkout_authenticates_lazy_blob_fetch`），69 个忽略；vitest 50 个文件、348 个测试通过（新增 3 个）；`npm run build`、fmt、clippy 通过。
+- 没有 runner 时，pipeline 失败被当作开发失败退回，agent 修不了，会反复失败到 `symphony/failed`。改为决策 65：加 `symphony/blocked`，评论说明删除 CI 配置或配置 runner 两种处理，收件箱和详情页显示这条评论（`a_pipeline_without_a_runner_blocks_the_merge_and_names_the_choices`、`a_merge_check_that_blocks_shows_the_mergers_reason`）。
+- 用临时分支和 MR !18 实测：先有带 CI 的提交，再提交删除 `.gitlab-ci.yml`，新 head 没有 pipeline，但 MR 的 `head_pipeline` 仍是旧提交的 pending pipeline。原来的合并器在 sha 不一致时一直等待，选择"删除 CI 配置"后需求会永远停在 Merging。改为按 head 的完整 sha 查 pipeline（`pipelines?sha=` 只接受完整 sha），查不到时等待 10 分钟后跳过（`a_head_without_its_own_pipeline_is_merged_after_a_grace_period`、`the_heads_own_pipeline_counts_when_gitlab_reports_an_older_one`）。探针 MR 已关闭，分支已删除。
+- 修复后：`cargo test --workspace --no-fail-fast` 87 个测试目标，1575 个通过（比上面多 8 个），1 个失败（仍是基线中的 `partial_clone_checkout_authenticates_lazy_blob_fetch`），69 个忽略；vitest 50 个文件、349 个测试通过（多 4 个）；`npm run build`、fmt、clippy 通过。
 
 **尚未覆盖**：
 - 本机环境中的 Azure OpenAI key 无效（返回 401），新建需求对话、准入检查的 AI 判断和告警信号起草仍只用按脚本回复的假服务测过。AI 失败时，准入检查评论中写的是失败原因。
-- 项目有 `.gitlab-ci.yml` 而实例没有 runner 时：pipeline 先 pending 一到两个小时，期间合并器只写 info 日志，收件箱看不到；之后 job 以 `stuck_pending_no_matching_runners` 失败，合并器按第 5 项退回并计一次失败，harness 无法修复，会反复失败直到 `symphony/failed`。目前接入的项目需要删除 CI 配置。
+- 项目有 `.gitlab-ci.yml` 而实例没有 runner 时，GitLab 判定 job 失败之前（本次约 1 小时 44 分钟），合并器只是等待，收件箱看不到。判定之后按决策 65 处理。
 - rust-platform 的 orchestrator 主循环中出现 panic 时整个服务退出（本次 trailer 问题即如此），没有按需求隔离。
 - 已有的普通 GitLab issue 没有"转为需求"的入口，只能通过新建需求页面或打上阶段 label 进入流程。
 - 本机 kiro-cli 加载了 `~/.kiro/steering` 下的用户级 steering，运行记录中有个人配置告警。上线条件要求在干净的部署机器上核对。
@@ -1282,7 +1288,7 @@ P2 实现后固定下来的约定，P3 补充了 workpad、阶段 prompt 和 Sym
 | `<!-- symphony:illegal-transition from=<label> -->` | Symphony | 评论 | 回滚了 harness 不允许的 label 变更 |
 | `<!-- symphony:approval-blocked gates=G1,G3 -->` | Symphony | 评论 | 开发阶段审批失效，只能在收件箱解除 |
 | `<!-- symphony:gate-reverted gate=<关卡> -->` | Symphony | 评论 | spec/plan 派发前审批失效，已退回 Review |
-| `<!-- symphony:merge-check item=<n> -->` | Symphony | 评论 | 合并器第 n 项检查没有通过（9 为进入 Merge Review，10 为合并请求失败） |
+| `<!-- symphony:merge-check item=<n> -->` | Symphony | 评论 | 合并器第 n 项检查没有通过（9 为进入 Merge Review，10 为合并请求失败；5 且同时加了 `symphony/blocked` 时为没有 runner，见决策 65） |
 | `<!-- symphony:merged -->` | Symphony | 评论 | 已合并的最终 MR 列表 |
 | `<!-- symphony:discarded -->` | Symphony | 评论 | 只读阶段被丢弃的本地改动 |
 | `<!-- symphony:onboarding -->` | Symphony（web-platform） | issue 描述 | 项目接入 issue（`symphony/onboarding`） |
