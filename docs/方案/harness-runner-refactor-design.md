@@ -964,6 +964,8 @@ P1 中实测的结论见附录 C.8：
 | 63 | 提醒通过已有的通知渠道发出，每个需求在同一等待状态下只提醒一次；`gate.reminder_days` 是 web-platform 的系统配置 | 3.6 |
 | 64 | P4 只新增，不删除：GitHub、Gitea 项目继续使用文档流程，旧代码在 P5 删除 | 10.2 |
 | 65 | 没有 runner 导致 pipeline 失败时，合并器加 `symphony/blocked` 并说明两种处理，由开发者决定删除 CI 配置还是配置 runner，不退回开发、不计失败；head 没有自己的 pipeline 时等待 10 分钟后跳过第 5 项。备选：按失败退回（agent 修不了，会反复失败到 `symphony/failed`）；pending 期间按 runner 列表提前判断（`projects/:id/runners` 是否包含实例级 runner 无法在没有 runner 的实例上核实，误判会挡住正常的 pipeline） | 6.2 |
+| 66 | orchestrator 按需求隔离 panic：派发前核对、合并器、运行结束后的处理各自用 `catch_unwind` 包住。出错的需求暂停 30 分钟（`FlowSettings.panic_retry_after`）或到重启为止，收件箱和需求详情显示 `internal_error` 告警，其他需求照常运行。备选：保持原样（整个服务退出，重启后在同一个需求上再次退出）；每个需求单独开任务（orchestrator 的状态只在事件循环里串行修改，改动大） | 5.6 |
+| 67 | web-platform 的 LLM 用与厂商无关的 `AI_BASE_URL`、`AI_API_KEY`、`AI_MODEL` 配置，任何 OpenAI 兼容服务（模型需支持 function calling）或 Azure OpenAI 都可以；旧的 `AZURE_OPENAI_*` 在新变量未设置时仍然有效，空值视为未设置。备选：新建需求对话改用 kiro-cli（违背决策 11，每次对话一个进程）；不用 AI（只能手工填写） | 4.2 |
 
 ## 附录 B：已知并接受的风险
 
@@ -1259,12 +1261,13 @@ P4 只新增，不删除旧代码（决策 64）。新流程只对 GitLab 项目
 - 已合并的需求保留 `Merging` label（Done 就是 issue 关闭），详情页同时显示"合并中"和"已完成"。issue 关闭后不再显示阶段。
 - 没有 runner 时，pipeline 失败被当作开发失败退回，agent 修不了，会反复失败到 `symphony/failed`。改为决策 65：加 `symphony/blocked`，评论说明删除 CI 配置或配置 runner 两种处理，收件箱和详情页显示这条评论（`a_pipeline_without_a_runner_blocks_the_merge_and_names_the_choices`、`a_merge_check_that_blocks_shows_the_mergers_reason`）。
 - 用临时分支和 MR !18 实测：先有带 CI 的提交，再提交删除 `.gitlab-ci.yml`，新 head 没有 pipeline，但 MR 的 `head_pipeline` 仍是旧提交的 pending pipeline。原来的合并器在 sha 不一致时一直等待，选择"删除 CI 配置"后需求会永远停在 Merging。改为按 head 的完整 sha 查 pipeline（`pipelines?sha=` 只接受完整 sha），查不到时等待 10 分钟后跳过（`a_head_without_its_own_pipeline_is_merged_after_a_grace_period`、`the_heads_own_pipeline_counts_when_gitlab_reports_an_older_one`）。探针 MR 已关闭，分支已删除。
-- 修复后：`cargo test --workspace --no-fail-fast` 87 个测试目标，1575 个通过（比上面多 8 个），1 个失败（仍是基线中的 `partial_clone_checkout_authenticates_lazy_blob_fetch`），69 个忽略；vitest 50 个文件、349 个测试通过（多 4 个）；`npm run build`、fmt、clippy 通过。
+- orchestrator 中的 panic 让整个 rust-platform 退出，并在重启后的同一个需求上再次退出。改为决策 66：只暂停出错的需求并告警（`a_panic_on_one_issue_only_pauses_that_issue`、`a_paused_issue_is_retried_after_the_backoff`）。
+- 流式 AI 调用把错误响应按字节截到 200，中文错误内容会让请求 panic，改为按字符截取（`an_error_body_in_chinese_is_cut_without_panicking`）。LLM 配置改为 `AI_*`（决策 67）。
+- 修复后：`cargo test --workspace --no-fail-fast` 87 个测试目标，1581 个通过（比上面多 14 个），1 个失败（仍是基线中的 `partial_clone_checkout_authenticates_lazy_blob_fetch`），69 个忽略；vitest 50 个文件、349 个测试通过（多 4 个）；`npm run build`、fmt、clippy 通过。
 
 **尚未覆盖**：
-- 本机环境中的 Azure OpenAI key 无效（返回 401），新建需求对话、准入检查的 AI 判断和告警信号起草仍只用按脚本回复的假服务测过。AI 失败时，准入检查评论中写的是失败原因。
+- 新建需求对话、准入检查的 AI 判断和告警信号起草还没有用真实 LLM 跑过：本机原有的 Azure OpenAI key 无效（返回 401），新的 `AI_*` 配置（决策 67）等待接入团队现在使用的模型服务。AI 失败时，准入检查评论中写的是失败原因。
 - 项目有 `.gitlab-ci.yml` 而实例没有 runner 时，GitLab 判定 job 失败之前（本次约 1 小时 44 分钟），合并器只是等待，收件箱看不到。判定之后按决策 65 处理。
-- rust-platform 的 orchestrator 主循环中出现 panic 时整个服务退出（本次 trailer 问题即如此），没有按需求隔离。
 - 已有的普通 GitLab issue 没有"转为需求"的入口，只能通过新建需求页面或打上阶段 label 进入流程。
 - 本机 kiro-cli 加载了 `~/.kiro/steering` 下的用户级 steering，运行记录中有个人配置告警。上线条件要求在干净的部署机器上核对。
 - web-platform 生成的 GitLab WORKFLOW 仍带旧的 `codex` 和 `validation.gate` 段。rust-platform 不读取 `codex`；validation gate 只在运行以 Human Review、Testing 结束时生效，新流程不会这样结束。两者在 P5 删除。
