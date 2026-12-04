@@ -12,7 +12,7 @@ use chrono::{DateTime, Duration, Utc};
 
 use super::{
     ChildTask, Commit, FlowApi, FlowError, FlowIssue, LabelAction, LabelEvent, MergeRequest, Note,
-    ProtectedBranch,
+    Pipeline, ProtectedBranch,
 };
 use crate::stage::Stage;
 
@@ -38,6 +38,10 @@ pub struct MemoryRepo {
     pub fail_merge: Vec<u64>,
     /// username -> access level
     pub members: BTreeMap<String, u32>,
+    /// commit SHA -> its own latest pipeline
+    pub pipelines: BTreeMap<String, Pipeline>,
+    /// pipeline id -> `failure_reason` of its failed jobs
+    pub job_failures: BTreeMap<u64, Vec<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -380,6 +384,35 @@ impl FlowApi for MemoryFlowApi {
             .get(project)
             .and_then(|r| r.merge_requests.iter().find(|m| m.iid == iid).cloned())
             .ok_or_else(|| not_found("merge_request"))
+    }
+
+    async fn pipeline_for_sha(
+        &self,
+        project: &str,
+        sha: &str,
+    ) -> Result<Option<Pipeline>, FlowError> {
+        let s = self.call("pipeline_for_sha")?;
+        let repo = s.repos.get(project).ok_or_else(|| not_found(project))?;
+        let own = repo
+            .merge_requests
+            .iter()
+            .filter_map(|m| m.head_pipeline.as_ref())
+            .find(|p| p.sha == sha);
+        Ok(repo.pipelines.get(sha).or(own).cloned())
+    }
+
+    async fn pipeline_failure_reasons(
+        &self,
+        project: &str,
+        pipeline_id: u64,
+    ) -> Result<Vec<String>, FlowError> {
+        let s = self.call("pipeline_failure_reasons")?;
+        let repo = s.repos.get(project).ok_or_else(|| not_found(project))?;
+        Ok(repo
+            .job_failures
+            .get(&pipeline_id)
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn behind_count(

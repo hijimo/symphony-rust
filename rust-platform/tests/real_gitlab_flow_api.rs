@@ -355,7 +355,7 @@ async fn real_write_path_and_merge() {
     let issue = api.issue(iid).await.unwrap();
 
     // Item 4: no verification evidence yet.
-    match evaluate(&api, &issue, &repos, &protected, &[])
+    match evaluate(&api, &issue, &repos, &protected, &[], &[])
         .await
         .unwrap()
     {
@@ -378,7 +378,7 @@ async fn real_write_path_and_merge() {
         }
     };
     let decide = || async {
-        let d = evaluate(&api, &issue, &repos, &protected, &[])
+        let d = evaluate(&api, &issue, &repos, &protected, &[], &[])
             .await
             .unwrap();
         let p = api

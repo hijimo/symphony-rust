@@ -25,6 +25,10 @@ pub const DEFAULT_PROTECTED_PATHS: [&str; 5] = [
     ".github/workflows/**",
 ];
 
+/// `failure_reason` of a job no runner picked up (GitLab 19.5). The agent
+/// cannot fix it; people delete the CI configuration or add a runner.
+pub const NO_RUNNER_FAILURE: &str = "stuck_pending_no_matching_runners";
+
 /// What to do with a Merging issue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeDecision {
@@ -32,8 +36,14 @@ pub enum MergeDecision {
     Merge(Vec<MergeRequest>),
     /// The pipeline still runs; look again on the next poll.
     Wait(String),
+    /// The project has had pipelines but none ran for head `sha` yet. The
+    /// orchestrator waives item 5 for it after a grace period.
+    WaitForPipeline { sha: String, why: String },
     /// Back to In Progress with a comment (counts as a failure).
     SendBack { item: u8, reason: String },
+    /// Something only people can fix: `symphony/blocked` with a comment,
+    /// not counted as a failure.
+    Block { item: u8, reason: String },
     /// Protected paths changed: Merge Review.
     Review { paths: Vec<String> },
 }
@@ -213,6 +223,7 @@ pub async fn evaluate(
     repos: &[String],
     protected_paths: &[String],
     confirmed_shas: &[String],
+    pipeline_waived: &[String],
 ) -> Result<MergeDecision, FlowError> {
     let notes = api.notes(issue.iid).await?;
     let integration = integration_branch(notes.iter().map(|n| n.body.as_str()));
@@ -283,12 +294,40 @@ pub async fn evaluate(
     }
     // 5. Pipeline of the head, when there is one.
     for m in &mrs {
-        let Some(p) = &m.head_pipeline else { continue };
-        if p.sha != m.sha {
-            return Ok(MergeDecision::Wait(format!(
-                "{} !{}: pipeline for the head has not started",
-                m.project, m.iid
-            )));
+        // No pipeline at all: the project has no CI.
+        let Some(reported) = &m.head_pipeline else {
+            continue;
+        };
+        let pipeline = if reported.sha == m.sha {
+            Some(reported.clone())
+        } else {
+            // GitLab keeps an older commit's pipeline as the head pipeline
+            // when the head has none (CI configuration deleted, `[skip ci]`).
+            api.pipeline_for_sha(&m.project, &m.sha).await?
+        };
+        let Some(p) = pipeline else {
+            if pipeline_waived.contains(&m.sha) {
+                continue;
+            }
+            return Ok(MergeDecision::WaitForPipeline {
+                sha: m.sha.clone(),
+                why: format!("{} !{}: no pipeline for the head yet", m.project, m.iid),
+            });
+        };
+        if p.status == "failed"
+            && api
+                .pipeline_failure_reasons(&m.project, p.id)
+                .await?
+                .iter()
+                .any(|r| r == NO_RUNNER_FAILURE)
+        {
+            return Ok(MergeDecision::Block {
+                item: 5,
+                reason: format!(
+                    "{} !{} 的 pipeline {} 失败：GitLab 上没有能运行它的 runner（`{NO_RUNNER_FAILURE}`）。这不是代码问题，agent 无法修复，所以 Symphony 暂停了这个需求（`symphony/blocked`），不计入失败次数。\n\n请项目开发者选择：\n- 不需要 CI：删除仓库中的 CI 配置（`.gitlab-ci.yml`）。\n- 需要 CI：在 GitLab 上为项目配置 runner，然后重新运行这条 pipeline。\n\n处理后在 Symphony 的需求详情页回答，合并器会重新检查。",
+                    m.project, m.iid, p.id
+                ),
+            });
         }
         match p.status.as_str() {
             "success" | "skipped" | "manual" => {}

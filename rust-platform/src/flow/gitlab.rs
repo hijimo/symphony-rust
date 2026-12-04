@@ -100,6 +100,7 @@ struct ApiBranch {
 
 #[derive(Deserialize)]
 struct ApiPipeline {
+    id: u64,
     sha: String,
     status: String,
 }
@@ -157,6 +158,7 @@ fn mr(project: &str, m: ApiMr) -> MergeRequest {
         description: m.description.unwrap_or_default(),
         web_url: m.web_url,
         head_pipeline: m.head_pipeline.map(|p| Pipeline {
+            id: p.id,
             sha: p.sha,
             status: p.status,
         }),
@@ -556,6 +558,43 @@ impl FlowApi for GitlabFlowApi {
             )
             .await?;
         Ok(mr(project, m))
+    }
+
+    async fn pipeline_for_sha(
+        &self,
+        project: &str,
+        sha: &str,
+    ) -> Result<Option<Pipeline>, FlowError> {
+        // Newest first; `sha` must be the full SHA.
+        let list: Vec<ApiPipeline> = self
+            .get(
+                &format!("/projects/{}/pipelines", enc(project)),
+                &[("sha", sha), ("per_page", "1")],
+            )
+            .await?;
+        Ok(list.into_iter().next().map(|p| Pipeline {
+            id: p.id,
+            sha: p.sha,
+            status: p.status,
+        }))
+    }
+
+    async fn pipeline_failure_reasons(
+        &self,
+        project: &str,
+        pipeline_id: u64,
+    ) -> Result<Vec<String>, FlowError> {
+        #[derive(Deserialize)]
+        struct Job {
+            failure_reason: Option<String>,
+        }
+        let jobs: Vec<Job> = self
+            .get_pages(
+                &format!("/projects/{}/pipelines/{pipeline_id}/jobs", enc(project)),
+                &[("scope[]", "failed")],
+            )
+            .await?;
+        Ok(jobs.into_iter().filter_map(|j| j.failure_reason).collect())
     }
 
     async fn behind_count(&self, project: &str, sha: &str, target: &str) -> Result<u32, FlowError> {

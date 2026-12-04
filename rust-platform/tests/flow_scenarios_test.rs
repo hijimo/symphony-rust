@@ -1222,6 +1222,7 @@ fn final_mr(project: &str, iid: u64, issue: u64, sha: &str) -> MergeRequest {
         ),
         web_url: format!("https://gitlab.example/{project}/-/merge_requests/{iid}"),
         head_pipeline: Some(Pipeline {
+            id: iid + 1000,
             sha: sha.into(),
             status: "success".into(),
         }),
@@ -1501,6 +1502,121 @@ async fn the_merger_waits_for_a_running_pipeline() {
     h.tick().await;
     h.until("merged", |h| !merged(&h.api, "acme/app").is_empty())
         .await;
+}
+
+#[tokio::test]
+async fn a_pipeline_without_a_runner_blocks_the_merge_and_names_the_choices() {
+    // Found on real GitLab: with no runner, the job fails as
+    // `stuck_pending_no_matching_runners`. The agent cannot fix that.
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    merging_issue(&api, &approvals, 310, &["acme/app"]);
+    {
+        let mut s = api.lock();
+        let repo = s.repos.get_mut("acme/app").unwrap();
+        let p = repo.merge_requests[0].head_pipeline.as_mut().unwrap();
+        p.id = 77;
+        p.status = "failed".into();
+        repo.job_failures
+            .insert(77, vec!["stuck_pending_no_matching_runners".into()]);
+    }
+    let h = start_opts(api.clone(), merger_opts(approvals, &["acme/app"]));
+    h.until("blocked", |h| has(&h.api.labels(310), LABEL_BLOCKED))
+        .await;
+    h.idle().await;
+    assert!(merged(&api, "acme/app").is_empty());
+    assert!(
+        has(&api.labels(310), "Merging"),
+        "not sent back to development"
+    );
+    let notes = api.note_bodies(310);
+    let note = notes
+        .iter()
+        .find(|n| n.contains("<!-- symphony:merge-check item=5 -->"))
+        .expect("merge-check comment");
+    assert!(
+        note.contains("runner") && note.contains(".gitlab-ci.yml"),
+        "{note}"
+    );
+    assert_eq!(h.script.launches_of(310), 0);
+
+    // A runner was added and the pipeline ran again; someone answered.
+    {
+        let mut s = api.lock();
+        let p = s.repos.get_mut("acme/app").unwrap().merge_requests[0]
+            .head_pipeline
+            .as_mut()
+            .unwrap();
+        p.status = "success".into();
+    }
+    api.act_as("alice", |api| api.edit_labels(310, &[], &[LABEL_BLOCKED]));
+    h.tick().await;
+    h.until("merged", |h| !merged(&h.api, "acme/app").is_empty())
+        .await;
+}
+
+#[tokio::test]
+async fn a_head_without_its_own_pipeline_is_merged_after_a_grace_period() {
+    // Found on real GitLab: after the CI configuration is deleted, the MR
+    // keeps the older commit's pipeline as `head_pipeline`.
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    merging_issue(&api, &approvals, 311, &["acme/app"]);
+    {
+        let mut s = api.lock();
+        let p = s.repos.get_mut("acme/app").unwrap().merge_requests[0]
+            .head_pipeline
+            .as_mut()
+            .unwrap();
+        p.sha = "older0commit".into();
+        p.status = "failed".into();
+    }
+    let h = start_opts(api.clone(), merger_opts(approvals.clone(), &["acme/app"]));
+    h.tick().await;
+    h.idle().await;
+    h.tick().await;
+    h.idle().await;
+    assert!(
+        merged(&api, "acme/app").is_empty(),
+        "a pipeline may still start"
+    );
+    assert!(has(&api.labels(311), "Merging"));
+    drop(h);
+
+    let mut opts = merger_opts(approvals, &["acme/app"]);
+    opts.settings.pipeline_grace = Duration::ZERO;
+    let h = start_opts(api.clone(), opts);
+    h.idle().await;
+    h.tick().await;
+    h.until("merged", |h| !merged(&h.api, "acme/app").is_empty())
+        .await;
+}
+
+#[tokio::test]
+async fn the_heads_own_pipeline_counts_when_gitlab_reports_an_older_one() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    merging_issue(&api, &approvals, 312, &["acme/app"]);
+    {
+        let mut s = api.lock();
+        let repo = s.repos.get_mut("acme/app").unwrap();
+        let head = repo.merge_requests[0].sha.clone();
+        let p = repo.merge_requests[0].head_pipeline.as_mut().unwrap();
+        p.sha = "older0commit".into();
+        p.status = "failed".into();
+        repo.pipelines.insert(
+            head.clone(),
+            Pipeline {
+                id: 90,
+                sha: head,
+                status: "canceled".into(),
+            },
+        );
+    }
+    let h = start_opts(api.clone(), merger_opts(approvals, &["acme/app"]));
+    h.until("sent back", |h| has(&h.api.labels(312), "In Progress"))
+        .await;
+    assert!(merged(&api, "acme/app").is_empty());
 }
 
 #[tokio::test]

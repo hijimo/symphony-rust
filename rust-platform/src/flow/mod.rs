@@ -124,6 +124,7 @@ impl ProtectedBranch {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pipeline {
+    pub id: u64,
     pub sha: String,
     /// `success`, `failed`, `running`, `pending`, `created`, `canceled`, ...
     pub status: String,
@@ -203,6 +204,19 @@ pub trait FlowApi: Send + Sync {
     ) -> Result<Vec<MergeRequest>, FlowError>;
     /// One merge request with its head pipeline.
     async fn merge_request(&self, project: &str, iid: u64) -> Result<MergeRequest, FlowError>;
+    /// Latest pipeline that ran for exactly `sha`. GitLab reports an older
+    /// commit's pipeline as the MR head pipeline when the head has none.
+    async fn pipeline_for_sha(
+        &self,
+        project: &str,
+        sha: &str,
+    ) -> Result<Option<Pipeline>, FlowError>;
+    /// `failure_reason` of the failed jobs of a pipeline.
+    async fn pipeline_failure_reasons(
+        &self,
+        project: &str,
+        pipeline_id: u64,
+    ) -> Result<Vec<String>, FlowError>;
     /// Commits of `target` that `sha` does not contain (merge-base compare).
     async fn behind_count(&self, project: &str, sha: &str, target: &str) -> Result<u32, FlowError>;
     /// Commits of a merge request, oldest first.

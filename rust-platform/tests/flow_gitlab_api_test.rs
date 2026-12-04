@@ -163,7 +163,7 @@ async fn repository_queries() {
             "iid": 3, "source_branch": "integration/5-x", "target_branch": "main",
             "state": "opened", "draft": false, "has_conflicts": false, "sha": "new",
             "description": "Closes #5", "web_url": "u",
-            "head_pipeline": {"sha": "new", "status": "running"}
+            "head_pipeline": {"id": 41, "sha": "new", "status": "running"}
         })))
         .mount(&server)
         .await;
@@ -209,6 +209,53 @@ async fn repository_queries() {
     );
     assert_eq!(api.branch_sha("acme/app", "gone").await.unwrap(), None);
     api.merge("acme/app", 3, "new").await.unwrap();
+}
+
+#[tokio::test]
+async fn pipeline_of_a_head_and_why_its_jobs_failed() {
+    // Shapes checked against GitLab CE 19.5.3 (appendix C.11).
+    let server = MockServer::start().await;
+    let p = "/api/v4/projects/acme%2Fapp";
+    Mock::given(method("GET"))
+        .and(path(format!("{p}/pipelines")))
+        .and(query_param("sha", "head"))
+        .and(query_param("per_page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"id": 52, "sha": "head", "status": "failed", "ref": "integration/5-x"}
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{p}/pipelines")))
+        .and(query_param("sha", "none"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{p}/pipelines/52/jobs")))
+        .and(query_param("scope[]", "failed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"name": "test", "status": "failed", "failure_reason": "stuck_pending_no_matching_runners"},
+            {"name": "lint", "status": "failed"}
+        ])))
+        .mount(&server)
+        .await;
+
+    let api = api(&server).await;
+    let pipeline = api
+        .pipeline_for_sha("acme/app", "head")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((pipeline.id, pipeline.status.as_str()), (52, "failed"));
+    assert_eq!(
+        api.pipeline_for_sha("acme/app", "none").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        api.pipeline_failure_reasons("acme/app", 52).await.unwrap(),
+        vec!["stuck_pending_no_matching_runners"]
+    );
 }
 
 #[tokio::test]

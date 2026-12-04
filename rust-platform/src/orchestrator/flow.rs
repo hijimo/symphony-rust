@@ -55,6 +55,9 @@ pub struct FlowSettings {
     /// harness does not use the project token (design §6.1). Its label
     /// changes and comments are the agent's, like the token user's.
     pub harness_user: Option<String>,
+    /// How long the merger waits for a pipeline of a new head when the
+    /// project has had pipelines before (design §6.2 item 5).
+    pub pipeline_grace: Duration,
 }
 
 impl Default for FlowSettings {
@@ -73,6 +76,7 @@ impl Default for FlowSettings {
                 .map(|p| p.to_string())
                 .collect(),
             harness_user: None,
+            pipeline_grace: Duration::from_secs(600),
         }
     }
 }
@@ -563,12 +567,20 @@ impl Orchestrator {
             Ok(r) => r,
             Err(_) => return,
         };
+        let grace = flow.settings.pipeline_grace;
+        let waived: Vec<String> = self
+            .pipeline_absent_since
+            .iter()
+            .filter(|(_, since)| since.elapsed() >= grace)
+            .map(|(sha, _)| sha.clone())
+            .collect();
         let decision = match merger::evaluate(
             flow.api.as_ref(),
             &issue,
             &flow.repos,
             &flow.settings.protected_paths,
             &records.merge_confirmations,
+            &waived,
         )
         .await
         {
@@ -580,8 +592,32 @@ impl Orchestrator {
         };
         match decision {
             MergeDecision::Wait(why) => tracing::info!(iid, why, "merger waits"),
+            MergeDecision::WaitForPipeline { sha, why } => {
+                tracing::info!(iid, why, "merger waits for a pipeline of the head");
+                self.pipeline_absent_since
+                    .entry(sha)
+                    .or_insert_with(Instant::now);
+            }
             MergeDecision::SendBack { item, reason } => {
                 self.merge_send_back(&flow, iid, item, &reason, &[]).await;
+            }
+            MergeDecision::Block { item, reason } => {
+                tracing::warn!(
+                    iid,
+                    item,
+                    reason,
+                    "merge check needs people; symphony/blocked"
+                );
+                let _ = flow
+                    .api
+                    .comment(
+                        iid,
+                        &format!("{} item={item} -->\n{reason}", merger::MERGE_CHECK_MARKER),
+                    )
+                    .await;
+                if let Err(e) = flow.api.add_labels(iid, &[LABEL_BLOCKED]).await {
+                    tracing::warn!(iid, error = %e, "adding symphony/blocked failed");
+                }
             }
             MergeDecision::Review { paths } => {
                 tracing::info!(iid, paths = ?paths, "protected paths changed; Merge Review");

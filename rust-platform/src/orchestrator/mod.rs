@@ -87,6 +87,8 @@ pub struct Orchestrator {
     token_user: Option<String>,
     /// Branch protection results per repository (design §6.1).
     protection_cache: std::collections::HashMap<String, (Instant, Result<(), String>)>,
+    /// Head SHAs of final MRs first seen without their own pipeline.
+    pipeline_absent_since: std::collections::HashMap<String, Instant>,
 }
 
 impl Orchestrator {
@@ -124,6 +126,7 @@ impl Orchestrator {
             alerts: Default::default(),
             token_user: None,
             protection_cache: Default::default(),
+            pipeline_absent_since: Default::default(),
         }
     }
 
