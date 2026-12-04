@@ -33,6 +33,29 @@ export function stripFrontmatter(text: string): string {
   return end >= 0 ? text.slice(end + 5) : text;
 }
 
+interface MdNode {
+  type: string;
+  value?: string;
+  children?: MdNode[];
+}
+
+const COMMENT = /^\s*<!--[\s\S]*-->\s*$/;
+
+function dropComments(node: MdNode): void {
+  if (!node.children) return;
+  node.children = node.children.filter((c) => !(c.type === 'html' && COMMENT.test(c.value ?? '')));
+  node.children.forEach(dropComments);
+}
+
+/**
+ * GitLab hides `<!-- ... -->` (template placeholders, Symphony markers);
+ * react-markdown would print them as text. Code blocks are separate nodes
+ * and keep their comments.
+ */
+function remarkDropHtmlComments() {
+  return (tree: MdNode) => dropComments(tree);
+}
+
 export default function MarkdownPreview({
   content,
   onLineClick,
@@ -58,7 +81,7 @@ export default function MarkdownPreview({
       }}
     >
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkDropHtmlComments]}
         rehypePlugins={[rehypeHighlight]}
         components={{
           code({ className, children, ...rest }) {

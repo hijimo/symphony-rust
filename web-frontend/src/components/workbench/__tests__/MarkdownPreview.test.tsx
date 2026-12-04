@@ -55,4 +55,29 @@ describe('MarkdownPreview', () => {
     render(<MarkdownPreview content={'```mermaid\ngraph TD; A-->B;\n```\n'} />);
     expect(screen.getByTestId('mermaid')).toBeInTheDocument();
   });
+
+  it('hides HTML comments like GitLab does, but keeps them inside code', () => {
+    const content = [
+      '<!-- symphony:admission -->',
+      '## 准入检查',
+      '',
+      '- [ ] <!-- 每条都可以验证 -->',
+      '',
+      '<!--',
+      '多行注释',
+      '-->',
+      '',
+      '```markdown',
+      '<!-- symphony:spec -->',
+      '```',
+      '',
+    ].join('\n');
+    render(<MarkdownPreview content={content} />);
+    const preview = screen.getByTestId('markdown-preview');
+    expect(preview.textContent).not.toContain('symphony:admission');
+    expect(preview.textContent).not.toContain('每条都可以验证');
+    expect(preview.textContent).not.toContain('多行注释');
+    expect(preview.querySelector('pre')?.textContent).toContain('<!-- symphony:spec -->');
+    expect(screen.getByRole('heading', { level: 2, name: '准入检查' })).toBeInTheDocument();
+  });
 });
