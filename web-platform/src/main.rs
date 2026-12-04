@@ -75,7 +75,7 @@ async fn main() {
         Arc::new(AiService::new(config))
     });
     if ai_service.is_none() {
-        info!("AI service not configured (AZURE_OPENAI_BASEURL/API_KEY not set)");
+        info!("AI service not configured (AI_BASE_URL/AI_API_KEY not set)");
     }
 
     let phase3_rate_limiter = Arc::new(Phase3RateLimiter::new());

@@ -85,32 +85,28 @@ SYMPHONY_BIN=/absolute/path/to/symphony-rust/target/debug/symphony-platform
 SYMPHONY_WORKSPACE_ROOT=/absolute/path/to/symphony-rust/workspaces
 ```
 
-### AI Issue 生成配置
+### LLM 配置
 
-AI 功能由 `web-platform` 后端读取环境变量。只有同时设置 `AZURE_OPENAI_BASEURL` 和 `AZURE_OPENAI_API_KEY` 时，AI 服务才会启用；未设置时，系统仍可正常手动创建 Issue。
+新建需求对话、准入检查、告警信号起草和 AI 生成 Issue 由 `web-platform` 后端调用 LLM。只有同时设置 `AI_BASE_URL` 和 `AI_API_KEY` 时才启用；未设置时，需求和 Issue 仍可手工填写。旧的 `AZURE_OPENAI_BASEURL`、`AZURE_OPENAI_API_KEY`、`AZURE_OPENAI_MODEL` 仍然有效，新变量优先；值为空视为未设置。
 
-Azure OpenAI 示例：
+OpenAI 兼容服务（`AI_BASE_URL` 以 `/v1` 结尾）。新建需求对话会调用工具，模型需要支持 function calling：
 
 ```bash
-AZURE_OPENAI_BASEURL=https://your-resource.openai.azure.com
-AZURE_OPENAI_API_KEY=your-azure-openai-key
-AZURE_OPENAI_MODEL=your-deployment-name
-AI_MODEL_FAMILY=gpt5
+AI_BASE_URL=https://your-llm-host/v1
+AI_API_KEY=your-key
+AI_MODEL=your-model
 AI_MAX_TOKENS=4096
 AI_RATE_LIMIT_PER_MINUTE=10
 AI_GLOBAL_RATE_LIMIT_PER_MINUTE=30
 ```
 
-OpenAI-compatible `/v1` 示例：
+Azure OpenAI（`AI_MODEL` 写部署名）：
 
 ```bash
-AZURE_OPENAI_BASEURL=https://api.openai.com/v1
-AZURE_OPENAI_API_KEY=your-openai-api-key
-AZURE_OPENAI_MODEL=gpt-5.5
+AI_BASE_URL=https://your-resource.openai.azure.com
+AI_API_KEY=your-azure-openai-key
+AI_MODEL=your-deployment-name
 AI_MODEL_FAMILY=gpt5
-AI_MAX_TOKENS=4096
-AI_RATE_LIMIT_PER_MINUTE=10
-AI_GLOBAL_RATE_LIMIT_PER_MINUTE=30
 ```
 
 `AI_MODEL_FAMILY` 控制请求参数兼容性：
@@ -120,7 +116,7 @@ AI_GLOBAL_RATE_LIMIT_PER_MINUTE=30
 | `gpt5` | GPT-5 / 推理模型 / Azure 自定义部署名指向 GPT-5 时 | 使用 `max_completion_tokens`，不发送 `temperature` |
 | `legacy` | 旧 Chat Completions 模型 | 使用 `max_tokens`，发送 `temperature=0.7` |
 
-如果 `AZURE_OPENAI_MODEL` 本身以 `gpt-5`、`o1`、`o3`、`o4` 开头，未设置 `AI_MODEL_FAMILY` 时会自动推断为 `gpt5`。Azure 的部署名通常是自定义字符串，例如 `issue-generator-prod`，这时必须显式设置 `AI_MODEL_FAMILY=gpt5`，否则后端无法从部署名判断真实模型能力。
+如果 `AI_MODEL` 本身以 `gpt-5`、`o1`、`o3`、`o4` 开头，未设置 `AI_MODEL_FAMILY` 时会自动推断为 `gpt5`。Azure 的部署名通常是自定义字符串，例如 `issue-generator-prod`，这时必须显式设置 `AI_MODEL_FAMILY=gpt5`，否则后端无法从部署名判断真实模型能力。
 
 ## 环境变量参考
 
@@ -144,9 +140,9 @@ AI_GLOBAL_RATE_LIMIT_PER_MINUTE=30
 
 | 变量 | 必填 | 默认值 | 说明 |
 |------|------|--------|------|
-| `AZURE_OPENAI_BASEURL` | 否 | 无 | Azure OpenAI endpoint 或 OpenAI-compatible `/v1` base URL |
-| `AZURE_OPENAI_API_KEY` | 否 | 无 | AI 服务 API Key |
-| `AZURE_OPENAI_MODEL` | 否 | `gpt-5.5` | Azure deployment 名或 OpenAI 模型名 |
+| `AI_BASE_URL` | 否 | 无 | OpenAI-compatible `/v1` base URL 或 Azure OpenAI endpoint（旧名 `AZURE_OPENAI_BASEURL`） |
+| `AI_API_KEY` | 否 | 无 | LLM API Key（旧名 `AZURE_OPENAI_API_KEY`） |
+| `AI_MODEL` | 否 | `gpt-5.5` | 模型名或 Azure deployment 名（旧名 `AZURE_OPENAI_MODEL`） |
 | `AI_MODEL_FAMILY` | 否 | 按模型名推断 | `gpt5` 或 `legacy` |
 | `AI_MAX_TOKENS` | 否 | `4096` | 最大输出 token 数 |
 | `AI_RATE_LIMIT_PER_MINUTE` | 否 | `10` | 单用户 AI 请求限流 |
@@ -296,7 +292,7 @@ codex:
 
 ### AI 生成提示 “AI service is not configured”
 
-后端没有同时读取到 `AZURE_OPENAI_BASEURL` 和 `AZURE_OPENAI_API_KEY`。把它们写入 `.env.local` 后重启 `./dev.sh`。
+后端没有同时读取到 `AI_BASE_URL` 和 `AI_API_KEY`（或旧名 `AZURE_OPENAI_BASEURL`、`AZURE_OPENAI_API_KEY`）。把它们写入 `.env.local` 后重启 `./dev.sh`。
 
 ### AI 返回 `Unsupported parameter: max_tokens`
 

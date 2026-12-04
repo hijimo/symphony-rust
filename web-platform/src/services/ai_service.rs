@@ -51,34 +51,37 @@ impl AiServiceConfig {
     /// Load configuration from environment variables.
     /// Returns None if the required env vars are not set (AI feature disabled).
     pub fn from_env() -> Option<Self> {
-        let base_url = std::env::var("AZURE_OPENAI_BASEURL").ok()?;
-        let api_key = std::env::var("AZURE_OPENAI_API_KEY").ok()?;
-        let model = std::env::var("AZURE_OPENAI_MODEL").unwrap_or_else(|_| "gpt-5.5".to_string());
-        let model_family = std::env::var("AI_MODEL_FAMILY")
-            .ok()
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// `AI_BASE_URL`, `AI_API_KEY` and `AI_MODEL` name any OpenAI-compatible
+    /// service (base URL ending in `/v1`) or an Azure OpenAI resource. The
+    /// older `AZURE_OPENAI_*` names are read when the new ones are unset.
+    /// Empty values count as unset.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let var = |new: &str, old: &str| {
+            [new, old]
+                .into_iter()
+                .filter_map(&get)
+                .map(|v| v.trim().to_string())
+                .find(|v| !v.is_empty())
+        };
+        let base_url = var("AI_BASE_URL", "AZURE_OPENAI_BASEURL")?;
+        let api_key = var("AI_API_KEY", "AZURE_OPENAI_API_KEY")?;
+        let model = var("AI_MODEL", "AZURE_OPENAI_MODEL").unwrap_or_else(|| "gpt-5.5".to_string());
+        let number = |k: &str, default: u32| get(k).and_then(|v| v.parse().ok()).unwrap_or(default);
+        let model_family = get("AI_MODEL_FAMILY")
             .and_then(|v| AiModelFamily::from_env_value(&v))
             .unwrap_or_else(|| AiModelFamily::infer_from_model(&model));
-        let max_tokens = std::env::var("AI_MAX_TOKENS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4096);
-        let rate_limit_per_minute = std::env::var("AI_RATE_LIMIT_PER_MINUTE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10);
-        let global_rate_limit_per_minute = std::env::var("AI_GLOBAL_RATE_LIMIT_PER_MINUTE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(30);
 
         Some(Self {
             base_url,
             api_key,
             model,
             model_family,
-            max_tokens,
-            rate_limit_per_minute,
-            global_rate_limit_per_minute,
+            max_tokens: number("AI_MAX_TOKENS", 4096),
+            rate_limit_per_minute: number("AI_RATE_LIMIT_PER_MINUTE", 10),
+            global_rate_limit_per_minute: number("AI_GLOBAL_RATE_LIMIT_PER_MINUTE", 30),
         })
     }
 }
@@ -179,7 +182,7 @@ impl AiRateLimiter {
     }
 }
 
-/// The AI service client for Azure OpenAI.
+/// Chat completions client for an OpenAI-compatible service or Azure OpenAI.
 pub struct AiService {
     pub config: AiServiceConfig,
     pub http: Client,
@@ -318,7 +321,7 @@ impl AiService {
             return Err(format!(
                 "AI 服务返回错误 {}: {}",
                 status,
-                &body[..body.len().min(200)]
+                body.chars().take(200).collect::<String>()
             ));
         }
 
@@ -1071,5 +1074,88 @@ mod tests {
         });
 
         format!("http://{}", addr)
+    }
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn neutral_names_configure_any_openai_compatible_service() {
+        let c = AiServiceConfig::from_lookup(lookup(&[
+            (
+                "AI_BASE_URL",
+                "https://dashscope.example/compatible-mode/v1",
+            ),
+            ("AI_API_KEY", "k"),
+            ("AI_MODEL", "qwen-max"),
+            // Old names lose against the new ones.
+            ("AZURE_OPENAI_BASEURL", "https://old.example/openai/v1"),
+            ("AZURE_OPENAI_MODEL", "gpt-5.5"),
+        ]))
+        .expect("configured");
+        assert_eq!(c.base_url, "https://dashscope.example/compatible-mode/v1");
+        assert_eq!(c.api_key, "k");
+        assert_eq!(c.model, "qwen-max");
+        // Not a GPT-5 model: standard `max_tokens` and temperature.
+        assert_eq!(c.model_family, AiModelFamily::Legacy);
+    }
+
+    #[test]
+    fn the_azure_names_still_work() {
+        let c = AiServiceConfig::from_lookup(lookup(&[
+            ("AZURE_OPENAI_BASEURL", "https://r.openai.azure.com"),
+            ("AZURE_OPENAI_API_KEY", "k"),
+        ]))
+        .expect("configured");
+        assert_eq!(c.base_url, "https://r.openai.azure.com");
+        assert_eq!(c.model, "gpt-5.5");
+        assert_eq!(c.model_family, AiModelFamily::Gpt5);
+    }
+
+    #[test]
+    fn empty_values_leave_ai_disabled() {
+        // docker-compose passes `${AI_BASE_URL:-}` as an empty string.
+        assert!(AiServiceConfig::from_lookup(lookup(&[
+            ("AI_BASE_URL", ""),
+            ("AI_API_KEY", "k"),
+            ("AZURE_OPENAI_BASEURL", " "),
+        ]))
+        .is_none());
+        assert!(AiServiceConfig::from_lookup(lookup(&[])).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_error_body_in_chinese_is_cut_without_panicking() {
+        async fn handler() -> (axum::http::StatusCode, String) {
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                "鉴权失败，".repeat(40),
+            )
+        }
+        let app = Router::new().route("/v1/chat/completions", post(handler));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let service = AiService::new(AiServiceConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "k".into(),
+            model: "qwen-max".into(),
+            model_family: AiModelFamily::Legacy,
+            max_tokens: 10,
+            rate_limit_per_minute: 10,
+            global_rate_limit_per_minute: 30,
+        });
+        let err = match service.generate_stream("s", "u").await {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => e,
+        };
+        assert!(err.contains("401") && err.contains("鉴权失败"), "{err}");
     }
 }

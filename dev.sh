@@ -26,27 +26,25 @@ export RUST_LOG="${RUST_LOG:-web_platform=debug,tower_http=debug}"
 export SYMPHONY_BIN="${SYMPHONY_BIN:-$PROJECT_ROOT/target/debug/symphony-platform}"
 export SYMPHONY_WORKSPACE_ROOT="${SYMPHONY_WORKSPACE_ROOT:-$HOME/symphony-workspaces}"
 
-# AI Issue 生成配置。AZURE_OPENAI_BASEURL 和 AZURE_OPENAI_API_KEY 都存在时才启用。
-# Azure 示例：
-#   AZURE_OPENAI_BASEURL=https://<resource>.openai.azure.com
-#   AZURE_OPENAI_API_KEY=<your-key>
-#   AZURE_OPENAI_MODEL=<deployment-name>
-#   AI_MODEL_FAMILY=gpt5
-# OpenAI-compatible /v1 示例：
-#   AZURE_OPENAI_BASEURL=https://api.openai.com/v1
-#   AZURE_OPENAI_API_KEY=<your-key>
-#   AZURE_OPENAI_MODEL=gpt-5.5
-export AZURE_OPENAI_MODEL="${AZURE_OPENAI_MODEL:-gpt-5.5}"
+# LLM 配置（新建需求对话、准入检查、告警信号起草、AI 生成 Issue）。
+# AI_BASE_URL 和 AI_API_KEY 都存在时才启用。
+# OpenAI 兼容服务：AI_BASE_URL 以 /v1 结尾，AI_MODEL 写模型名。新建需求对话会调用工具，模型要支持 function calling。
+#   AI_BASE_URL=https://<host>/v1
+#   AI_API_KEY=<your-key>
+#   AI_MODEL=<model-name>
+# Azure OpenAI：AI_BASE_URL 写资源地址，AI_MODEL 写部署名；GPT-5 类部署加 AI_MODEL_FAMILY=gpt5。
+# 旧的 AZURE_OPENAI_BASEURL / AZURE_OPENAI_API_KEY / AZURE_OPENAI_MODEL 仍然有效，新变量优先。
 export AI_MAX_TOKENS="${AI_MAX_TOKENS:-4096}"
 export AI_RATE_LIMIT_PER_MINUTE="${AI_RATE_LIMIT_PER_MINUTE:-10}"
 export AI_GLOBAL_RATE_LIMIT_PER_MINUTE="${AI_GLOBAL_RATE_LIMIT_PER_MINUTE:-30}"
-if [ -n "${AI_MODEL_FAMILY:-}" ]; then
-    export AI_MODEL_FAMILY
-fi
-if [ -n "${AZURE_OPENAI_BASEURL:-}" ] && [ -n "${AZURE_OPENAI_API_KEY:-}" ]; then
-    export AZURE_OPENAI_BASEURL
-    export AZURE_OPENAI_API_KEY
-fi
+for name in AI_BASE_URL AI_API_KEY AI_MODEL AI_MODEL_FAMILY AZURE_OPENAI_BASEURL AZURE_OPENAI_API_KEY AZURE_OPENAI_MODEL; do
+    if [ -n "${!name:-}" ]; then
+        export "$name"
+    fi
+done
+AI_EFFECTIVE_URL="${AI_BASE_URL:-${AZURE_OPENAI_BASEURL:-}}"
+AI_EFFECTIVE_KEY="${AI_API_KEY:-${AZURE_OPENAI_API_KEY:-}}"
+AI_EFFECTIVE_MODEL="${AI_MODEL:-${AZURE_OPENAI_MODEL:-gpt-5.5}}"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -73,10 +71,10 @@ trap cleanup SIGINT SIGTERM
 
 echo -e "${GREEN}=== Symphony Dev Environment ===${NC}"
 echo -e "Project: $PROJECT_ROOT"
-if [ -n "${AZURE_OPENAI_BASEURL:-}" ] && [ -n "${AZURE_OPENAI_API_KEY:-}" ]; then
-    echo -e "AI:      enabled (${AZURE_OPENAI_MODEL}, family=${AI_MODEL_FAMILY:-auto})"
+if [ -n "$AI_EFFECTIVE_URL" ] && [ -n "$AI_EFFECTIVE_KEY" ]; then
+    echo -e "AI:      enabled (${AI_EFFECTIVE_MODEL}, family=${AI_MODEL_FAMILY:-auto})"
 else
-    echo -e "AI:      disabled (set AZURE_OPENAI_BASEURL and AZURE_OPENAI_API_KEY to enable)"
+    echo -e "AI:      disabled (set AI_BASE_URL and AI_API_KEY to enable)"
 fi
 echo ""
 
