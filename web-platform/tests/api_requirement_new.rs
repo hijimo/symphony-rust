@@ -286,6 +286,37 @@ async fn plan_track_is_for_g3_approvers_and_waives_g1_g2() {
 }
 
 #[tokio::test]
+async fn the_submitter_is_shown_as_author_not_the_token_account() {
+    // Found on real GitLab: every issue is written with the project token,
+    // so GitLab names the token account as author.
+    let app = ReqApp::new().await;
+    let bob = app.member("bob", 30).await;
+    let body = json!({"kind": "bug", "title": "导出失败",
+        "description": "## 现象\n导出 500\n## 复现步骤\n1. 点导出\n## 期望结果\n下载\n## 实际结果\n500\n## 环境\nprod\n## 影响范围\n全部用户\n## 验收标准\n- [ ] 能导出\n## 不做的事\n无\n## 影响面（粗估）\n导出模块\n## 待 spec 确认的问题\n",
+        "track": "full"});
+    let (st, v) = app.post_as(&bob, &app.req(""), body).await;
+    assert_eq!(st, 200, "{v}");
+    let iid = v["data"]["iid"].as_u64().unwrap();
+    assert_ne!(app.gitlab.issue(iid).author, "bob");
+    let (_, d) = app.get(&app.req(&format!("/{iid}"))).await;
+    assert_eq!(d["data"]["author"], "bob", "{d}");
+    let (_, l) = app.get(&app.req("")).await;
+    let row = l["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["iid"] == iid)
+        .unwrap();
+    assert_eq!(row["author"], "bob", "{row}");
+    // Issues opened elsewhere keep their GitLab author.
+    let other = app
+        .gitlab
+        .add_issue("别处建的", INTENT, &["doc:intent-review"]);
+    let (_, d) = app.get(&app.req(&format!("/{other}"))).await;
+    assert_eq!(d["data"]["author"], app.gitlab.issue(other).author.as_str());
+}
+
+#[tokio::test]
 async fn resubmitting_after_change_requests_updates_the_issue_and_the_admission_check() {
     let app = ReqApp::new().await;
     let iid = app

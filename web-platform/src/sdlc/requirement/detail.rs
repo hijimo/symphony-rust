@@ -38,6 +38,7 @@ pub async fn list(ctx: &Ctx, state: Option<&str>) -> Result<Vec<Row>> {
             ..IssueQuery::default()
         })
         .await?;
+    let submitters = store::submitters(&ctx.pool(), ctx.project.id)?;
     Ok(issues
         .into_iter()
         .filter(|i| i.issue_type == "issue")
@@ -51,7 +52,7 @@ pub async fn list(ctx: &Ctx, state: Option<&str>) -> Result<Vec<Row>> {
                 failed: has_label(&i.labels, LABEL_FAILED),
                 labels: i.labels,
                 web_url: i.web_url,
-                author: i.author,
+                author: submitters.get(&i.iid).cloned().unwrap_or(i.author),
                 assignees: i.assignees,
                 updated_at: i.updated_at.to_rfc3339(),
             })
@@ -232,7 +233,9 @@ pub async fn detail(ctx: &Ctx, iid: u64) -> Result<Detail> {
         stage,
         labels: issue.labels,
         milestone: issue.milestone,
-        author: issue.author,
+        author: store::submitters(&pool, ctx.project.id)?
+            .remove(&iid)
+            .unwrap_or(issue.author),
         assignees: issue.assignees,
         created_at: issue.created_at.to_rfc3339(),
         updated_at: issue.updated_at.to_rfc3339(),

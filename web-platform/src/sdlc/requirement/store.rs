@@ -1,6 +1,8 @@
 //! Requirement records, gate approvals, Merge Review confirmations and
 //! requirement events (V031, design §3.4, §9.5).
 
+use std::collections::HashMap;
+
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 
@@ -118,6 +120,20 @@ pub fn list(pool: &DbPool, project_id: i64) -> Result<Vec<Requirement>> {
             signal_id: r.get(5)?,
             created_at: r.get(6)?,
         })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Symphony usernames of the people who submitted the project's
+/// requirements, by issue. GitLab names the token account as author.
+pub fn submitters(pool: &DbPool, project_id: i64) -> Result<HashMap<u64, String>> {
+    let c = pool.get()?;
+    let mut stmt = c.prepare(
+        "SELECT r.issue_iid, u.username FROM requirements r
+         JOIN users u ON u.id = r.created_by WHERE r.project_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![project_id], |r| {
+        Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
     })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
