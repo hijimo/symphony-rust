@@ -7,7 +7,9 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::params;
 use serde::Serialize;
 
-use super::anchor::{self, APPROVAL_BLOCKED_MARKER, FAILED_MARKER, MERGED_MARKER};
+use super::anchor::{
+    self, APPROVAL_BLOCKED_MARKER, FAILED_MARKER, MERGED_MARKER, MERGE_CHECK_MARKER,
+};
 use super::context::Ctx;
 use super::gitlab::{Issue, IssueQuery, Note, ProjectGitLab};
 use super::{has_label, Gate, Stage, LABEL_BLOCKED, LABEL_CANCELLED, LABEL_FAILED};
@@ -199,6 +201,13 @@ async fn collect(project: &Project, gl: &ProjectGitLab, reminder_days: i64) -> R
                 {
                     item.kind = ItemKind::ApprovalChanged;
                     item.message = latest_with(&notes, APPROVAL_BLOCKED_MARKER);
+                } else if stage == Stage::Merging
+                    && notes
+                        .iter()
+                        .any(|n| n.created_at >= window && n.body.contains(MERGE_CHECK_MARKER))
+                {
+                    // The merger needs people, e.g. no runner for the pipeline.
+                    item.message = latest_with(&notes, MERGE_CHECK_MARKER);
                 } else {
                     if token_user.is_none() {
                         token_user = Some(gl.current_user().await?);

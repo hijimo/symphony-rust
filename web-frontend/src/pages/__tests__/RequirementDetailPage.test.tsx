@@ -118,6 +118,18 @@ describe('RequirementDetailPage', () => {
     expect(screen.queryByText('合并中')).not.toBeInTheDocument();
   });
 
+  it('a blocked merge shows the merger reason next to the answer box', async () => {
+    detail = makeDetail({
+      stage: 'merging',
+      blocked: true,
+      currentRun: null,
+      mergeCheck: '<!-- symphony:merge-check item=5 -->\npipeline 52 失败：GitLab 上没有能运行它的 runner。',
+    });
+    renderPage();
+    expect(await screen.findByText(/没有能运行它的 runner/)).toBeInTheDocument();
+    expect(screen.getByLabelText('回答')).toBeInTheDocument();
+  });
+
   it('answers the agent and retries failed requirements', async () => {
     detail = makeDetail({ blocked: true, failed: true });
     renderPage();

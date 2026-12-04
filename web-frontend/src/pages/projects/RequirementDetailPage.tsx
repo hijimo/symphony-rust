@@ -115,6 +115,8 @@ export default function RequirementDetailPage() {
   const development = detail.stage !== null && DEVELOPMENT.includes(detail.stage);
   const finalMrs = detail.mergeRequests.filter((m) => m.final && m.state === 'opened');
   const question = detail.blocked && review && !review.approvalBlocked;
+  // The merger blocked the issue (e.g. no runner); its comment says why.
+  const mergeBlocked = detail.stage === 'merging' && !!detail.mergeCheck;
 
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, maxWidth: 1100 }}>
@@ -166,10 +168,18 @@ export default function RequirementDetailPage() {
 
       {question && (
         <Paper variant="outlined" sx={{ p: 2 }}>
-          <Typography variant="subtitle1" sx={{ fontWeight: 600 }}>agent 在等待回答</Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-            问题见 issue 最新的评论。回答会以评论写入 issue（注明回答人），然后去掉 symphony/blocked。
+          <Typography variant="subtitle1" sx={{ fontWeight: 600 }}>
+            {mergeBlocked ? '合并器在等人处理' : 'agent 在等待回答'}
           </Typography>
+          {mergeBlocked ? (
+            <Box sx={{ bgcolor: '#f3f3fe', borderRadius: 1, mb: 1 }}>
+              <MarkdownPreview content={detail.mergeCheck ?? ''} />
+            </Box>
+          ) : (
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+              问题见 issue 最新的评论。回答会以评论写入 issue（注明回答人），然后去掉 symphony/blocked。
+            </Typography>
+          )}
           <TextField fullWidth multiline minRows={3} label="回答" value={answer} onChange={(e) => setAnswer(e.target.value)} />
           <Button
             sx={{ mt: 1 }}

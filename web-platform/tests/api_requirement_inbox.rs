@@ -271,6 +271,29 @@ async fn inbox_collects_what_people_have_to_do() {
 }
 
 #[tokio::test]
+async fn a_merge_check_that_blocks_shows_the_mergers_reason() {
+    // rust-platform blocks a Merging issue when no runner can run the
+    // pipeline; the inbox shows why instead of an empty question.
+    let app = ReqApp::new().await;
+    let iid = app
+        .gitlab
+        .add_issue("runner", INTENT, &["Merging", "symphony/blocked"]);
+    app.gitlab.add_note(
+        iid,
+        TOKEN_USER,
+        "<!-- symphony:merge-check item=5 -->\nacme/app !3 的 pipeline 52 失败：GitLab 上没有能运行它的 runner。",
+    );
+    let (st, v) = app.get("/api/inbox").await;
+    assert_eq!(st, 200, "{v}");
+    let items = v["data"]["items"].as_array().unwrap();
+    let it = item(items, iid);
+    assert_eq!(it["kind"], "question");
+    let message = it["message"].as_str().unwrap_or_default();
+    assert!(message.contains("没有能运行它的 runner"), "{it}");
+    assert!(!message.contains("symphony:merge-check"), "{it}");
+}
+
+#[tokio::test]
 async fn overdue_requirements_are_reminded_once() {
     let app = ReqApp::new().await;
     let bob_id = {
