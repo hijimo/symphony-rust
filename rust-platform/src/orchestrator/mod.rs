@@ -89,6 +89,8 @@ pub struct Orchestrator {
     protection_cache: std::collections::HashMap<String, (Instant, Result<(), String>)>,
     /// Head SHAs of final MRs first seen without their own pipeline.
     pipeline_absent_since: std::collections::HashMap<String, Instant>,
+    /// Issues whose handling panicked, and when (paused for a while).
+    panicked: std::collections::HashMap<String, Instant>,
 }
 
 impl Orchestrator {
@@ -127,6 +129,7 @@ impl Orchestrator {
             token_user: None,
             protection_cache: Default::default(),
             pipeline_absent_since: Default::default(),
+            panicked: Default::default(),
         }
     }
 

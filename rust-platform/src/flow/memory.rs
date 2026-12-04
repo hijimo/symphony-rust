@@ -59,6 +59,10 @@ pub struct MemoryState {
     /// Monotonic clock for notes and events.
     pub clock: Option<DateTime<Utc>>,
     pub calls: Vec<String>,
+    /// Reading the notes of this issue panics (tests of panic isolation).
+    pub panic_on_notes: Option<u64>,
+    /// How often that panic fired.
+    pub panics: u32,
 }
 
 pub struct MemoryFlowApi {
@@ -264,6 +268,16 @@ impl FlowApi for MemoryFlowApi {
     }
 
     async fn notes(&self, iid: u64) -> Result<Vec<Note>, FlowError> {
+        {
+            let mut s = self.lock();
+            if s.panic_on_notes == Some(iid) {
+                s.panics += 1;
+                // Release the lock first: a poisoned mutex would fail every
+                // later call, which is not what is being tested.
+                drop(s);
+                panic!("injected panic reading the notes of #{iid}");
+            }
+        }
         Ok(self
             .call("notes")?
             .notes

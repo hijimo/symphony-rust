@@ -8,11 +8,14 @@
 //! - After every run: failure counting per stage group, transient retries,
 //!   login loss, continuation.
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -26,6 +29,9 @@ use crate::flow::merger::{self, MergeDecision};
 use crate::flow::{fingerprint, FlowApi, FlowIssue, IssueStateStore, LabelAction};
 use crate::models::{normalize_state, CancelReason, CodexEventUpdate, Issue, RetryKind};
 use crate::stage::{Stage, StageGroup, StageRun, LABEL_BLOCKED, LABEL_FAILED};
+
+/// Alert kind of a panic while handling one issue.
+pub const PANIC_ALERT: &str = "internal_error";
 
 /// Comment marker of Symphony's failure notice.
 pub const FAILED_MARKER: &str = "<!-- symphony:failed";
@@ -58,6 +64,9 @@ pub struct FlowSettings {
     /// How long the merger waits for a pipeline of a new head when the
     /// project has had pipelines before (design §6.2 item 5).
     pub pipeline_grace: Duration,
+    /// After a panic while handling an issue, how long the issue is left
+    /// alone before Symphony tries it again.
+    pub panic_retry_after: Duration,
 }
 
 impl Default for FlowSettings {
@@ -77,6 +86,7 @@ impl Default for FlowSettings {
                 .collect(),
             harness_user: None,
             pipeline_grace: Duration::from_secs(600),
+            panic_retry_after: Duration::from_secs(1800),
         }
     }
 }
@@ -194,8 +204,82 @@ impl Orchestrator {
         self.alerts.values().cloned().collect()
     }
 
-    /// Admission check before a dispatch (design §3.1, §3.4).
+    /// Admission check before a dispatch (design §3.1, §3.4). A panic
+    /// pauses only this issue (`internal_error` alert); others continue.
     pub(super) async fn admit(&mut self, issue: &Issue) -> Admission {
+        if let Some(at) = self.panicked.get(&issue.id) {
+            let retry_after = self
+                .flow
+                .as_ref()
+                .map_or(Duration::ZERO, |f| f.settings.panic_retry_after);
+            if at.elapsed() < retry_after {
+                return Admission::Skip("paused after a panic".into());
+            }
+        }
+        match AssertUnwindSafe(self.admit_unguarded(issue))
+            .catch_unwind()
+            .await
+        {
+            Ok(admission) => {
+                if self.panicked.remove(&issue.id).is_some() {
+                    self.clear_alert(&issue.id, PANIC_ALERT);
+                }
+                admission
+            }
+            Err(payload) => {
+                self.on_panic(&issue.id, "派发前核对", payload);
+                Admission::Skip("panicked".into())
+            }
+        }
+    }
+
+    /// The merger with the same panic isolation as admission.
+    pub(super) async fn run_merger(&mut self, issue: FlowIssue) {
+        let issue_id = issue.iid.to_string();
+        if let Err(payload) = AssertUnwindSafe(self.run_merger_unguarded(issue))
+            .catch_unwind()
+            .await
+        {
+            self.on_panic(&issue_id, "合并器", payload);
+        }
+    }
+
+    /// End-of-run handling with the same panic isolation as admission.
+    pub(super) async fn on_worker_report(&mut self, issue_id: &str, report: RunReport) {
+        if let Err(payload) = AssertUnwindSafe(self.on_worker_report_unguarded(issue_id, report))
+            .catch_unwind()
+            .await
+        {
+            // The run already left `running`; free the claim so the issue
+            // is admitted (and paused) like any other.
+            release_claim(&mut self.state, issue_id);
+            self.on_panic(issue_id, "运行结束后的处理", payload);
+        }
+    }
+
+    /// Log, remember and alert a panic while handling one issue.
+    fn on_panic(&mut self, issue_id: &str, during: &str, payload: Box<dyn Any + Send>) {
+        let what = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        tracing::error!(issue_id, during, panic = %what, "panic while handling an issue; pausing it");
+        self.panicked.insert(issue_id.to_string(), Instant::now());
+        let minutes = self
+            .flow
+            .as_ref()
+            .map_or(0, |f| f.settings.panic_retry_after.as_secs() / 60);
+        self.set_alert(
+            issue_id,
+            PANIC_ALERT,
+            format!(
+                "Symphony 在{during}时出错，已暂停处理 #{issue_id}，{minutes} 分钟后或重启后重试，其他需求不受影响：{what}"
+            ),
+        );
+    }
+
+    async fn admit_unguarded(&mut self, issue: &Issue) -> Admission {
         let Some(flow) = self.flow.clone() else {
             return Admission::Run(Box::new(issue.clone()), None);
         };
@@ -556,7 +640,7 @@ impl Orchestrator {
 
     /// The merger (design §6.2): mechanical checks, then merge at the
     /// verified head SHA. Runs inside the event loop; no slot is used.
-    pub(super) async fn run_merger(&mut self, issue: FlowIssue) {
+    async fn run_merger_unguarded(&mut self, issue: FlowIssue) {
         let Some(flow) = self.flow.clone() else {
             return;
         };
@@ -860,7 +944,7 @@ impl Orchestrator {
     }
 
     /// Handle the end of a run (design §5.6).
-    pub(super) async fn on_worker_report(&mut self, issue_id: &str, report: RunReport) {
+    async fn on_worker_report_unguarded(&mut self, issue_id: &str, report: RunReport) {
         let Some(entry) = self.state.running.remove(issue_id) else {
             return;
         };

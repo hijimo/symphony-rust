@@ -2736,6 +2736,7 @@ dependencies = [
  "clap",
  "dashmap",
  "dotenvy",
+ "futures-util",
  "hex",
  "libc",
  "liquid",

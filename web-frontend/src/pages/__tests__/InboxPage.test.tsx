@@ -60,7 +60,10 @@ describe('InboxPage', () => {
         item(5, { kind: 'intent_draft', stage: 'intent' }),
         item(6, { kind: 'merged', message: '已合并：!7' }),
       ],
-      alerts: [{ projectId: 7, projectName: 'app', iid: null, kind: 'dispatch_paused', message: '派发已暂停：未登录', since: '' }],
+      alerts: [
+        { projectId: 7, projectName: 'app', iid: null, kind: 'dispatch_paused', message: '派发已暂停：未登录', since: '' },
+        { projectId: 7, projectName: 'app', iid: 9, kind: 'internal_error', message: '已暂停处理 #9', since: '' },
+      ],
     };
     server.use(
       http.get('*/api/inbox', () => ok(inbox)),
@@ -88,6 +91,7 @@ describe('InboxPage', () => {
     expect(screen.getByTestId('inbox-item-4')).toHaveTextContent('你不是这一关的审批人');
     expect(screen.getByText('最近合并')).toBeInTheDocument();
     expect(screen.getByText(/派发已暂停：未登录/)).toBeInTheDocument();
+    expect(screen.getByText('app #9 · Symphony 内部错误')).toBeInTheDocument();
   });
 
   it('answers questions, retries failures and resumes dispatch in place', async () => {

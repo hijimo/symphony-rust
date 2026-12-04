@@ -1620,6 +1620,69 @@ async fn the_heads_own_pipeline_counts_when_gitlab_reports_an_older_one() {
 }
 
 #[tokio::test]
+async fn a_panic_on_one_issue_only_pauses_that_issue() {
+    // Found on real GitLab: a panic in the merger took the whole service
+    // down, and it crashed again on every restart.
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    merging_issue(&api, &approvals, 320, &["acme/app"]);
+    api.add_issue(321, INTENT, &["Todo"]);
+    api.lock().panic_on_notes = Some(320);
+    // Gate checks have their own tests.
+    let open = || {
+        let mut o = merger_opts(approvals.clone(), &["acme/app"]);
+        o.approvals = Arc::new(OpenApprovalSource);
+        o
+    };
+    let h = start_opts(api.clone(), open());
+    h.until("the other issue runs", |h| h.script.launches_of(321) == 1)
+        .await;
+    h.tick().await;
+    h.idle().await;
+    h.tick().await;
+    h.idle().await;
+    assert_eq!(api.lock().panics, 1, "not retried right away");
+    assert!(merged(&api, "acme/app").is_empty());
+    let alerts = h.state().await.alerts;
+    let alert = alerts
+        .iter()
+        .find(|a| a.issue_id == "320" && a.kind == "internal_error")
+        .unwrap_or_else(|| panic!("{alerts:?}"));
+    assert!(
+        alert.message.contains("injected panic"),
+        "{}",
+        alert.message
+    );
+    drop(h);
+
+    // Fixed (and restarted): the issue is handled again, the alert goes.
+    api.lock().panic_on_notes = None;
+    let h = start_opts(api.clone(), open());
+    h.until("merged", |h| !merged(&h.api, "acme/app").is_empty())
+        .await;
+    assert!(!h
+        .state()
+        .await
+        .alerts
+        .iter()
+        .any(|a| a.kind == "internal_error"));
+}
+
+#[tokio::test]
+async fn a_paused_issue_is_retried_after_the_backoff() {
+    let api = Arc::new(MemoryFlowApi::default());
+    let approvals = Arc::new(MemoryApprovalSource::default());
+    merging_issue(&api, &approvals, 322, &["acme/app"]);
+    api.lock().panic_on_notes = Some(322);
+    let mut opts = merger_opts(approvals, &["acme/app"]);
+    opts.settings.panic_retry_after = Duration::ZERO;
+    let h = start_opts(api.clone(), opts);
+    h.until("panicked", |h| h.api.lock().panics >= 1).await;
+    h.tick().await;
+    h.until("retried", |h| h.api.lock().panics >= 2).await;
+}
+
+#[tokio::test]
 async fn evidence_tasks_and_architecture_impact_are_checked() {
     type Breaker = fn(&MemoryFlowApi, u64, &str);
     let cases: [(u64, &str, &str, Breaker); 3] = [

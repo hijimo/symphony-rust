@@ -14,6 +14,7 @@ const ALERT_LABEL: Record<string, string> = {
   label_conflict: '多个状态 label',
   approval_mismatch: '审批与内容不一致',
   gitlab_unavailable: 'GitLab 不可用',
+  internal_error: 'Symphony 内部错误',
 };
 
 function ItemCard({ item, onChanged }: { item: InboxItem; onChanged: () => void }) {
