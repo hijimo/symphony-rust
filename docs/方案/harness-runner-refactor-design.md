@@ -838,7 +838,7 @@ flowchart TB
 | P1 ✅ | `AcpClient` 替换 `CodexClient`；进程模型；运行环境；第 12 章中与 kiro 相关的待验证项 | 用假 ACP server 的单元和集成测试通过；第 11 章中与进程相关的前 5 个场景通过。已完成，见附录 C.8 |
 | P2 ✅ | 稳定性问题 S1 到 S15；派发前核对与运行后校验；失败计数与进展检查；合并器 | 第 11 章其余场景用模拟数据通过。已完成，见附录 C.9 |
 | P3 ✅ | org-config 全部内容（组织层规则、阶段 prompt、兜底 AGENTS.md、模板、skill）；AGENTS.md 分层注入；项目接入与每月巡检 issue | 真实 kiro 在测试项目上跑通 spec、plan、开发三个阶段，产出最终 MR 并进入 Merging。已完成，见附录 C.10 |
-| P4 | 关卡改为 issue 承载；新建需求、收件箱、需求详情、退回与取消；告警信号生成需求 | 从提需求到需求合并，全程不需要打开 GitLab 页面。功能和自动化测试已完成，见附录 C.11；真实端到端待做 |
+| P4 ✅ | 关卡改为 issue 承载；新建需求、收件箱、需求详情、退回与取消；告警信号生成需求 | 从提需求到需求合并，全程不需要打开 GitLab 页面。已完成，见附录 C.11 |
 | P5 | 删除第 9 章列出的旧代码；数据库迁移 | 仓库中不再引用 codex、`docs/changes`、validation gate |
 
 ### 10.3 上线条件
@@ -1167,7 +1167,7 @@ GitLab 和 web-platform 接口的请求形状用 wiremock 测试（`tests/flow_g
 - 测试提交带 `Symphony-Test: 51` trailer。
 - 两个 Task MR（!10、!11）都用 `--sha` 合入集成分支；Task 上贴了验证证据（包括负向验证）后被关闭。
 - 最终 MR !12 的描述中有 `<!-- symphony:verify sha=9dcf32c… result=pass -->` 和 `Closes #50`，label 改为 `Merging`。
-- 之后合并器每次轮询都报告"pipeline pending"：项目唯一的 runner 已经 stale，pipeline 不会开始。其余各项已单独核实通过，第 6 项是在下面的修复之后：
+- 之后合并器每次轮询都报告"pipeline pending"：实例上没有能接这个 job 的 runner，pipeline 不会开始（约 1 小时 44 分钟后 GitLab 以 `stuck_pending_no_matching_runners` 把 job 判为失败，见 C.11）。其余各项已单独核实通过，第 6 项是在下面的修复之后：
   - 第 2 项：MR open、非 draft、没有冲突（`mergeable`）。
   - 第 3 项：不落后 main。
   - 第 4 项：验证证据针对当前 head。
@@ -1202,8 +1202,8 @@ GitLab 和 web-platform 接口的请求形状用 wiremock 测试（`tests/flow_g
 `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings` 通过。P3 没有改动 web-frontend。web-platform 的 `api_symphony_issues` 测试是先实现后写的。
 
 **尚未覆盖**：
-- 合并器在真实 GitLab 上合并最终 MR：写路径测试已覆盖按 sha 合并，但端到端需求 #50 因 runner 不可用停在 pipeline 等待。
-- 项目接入和每月巡检 issue 只在假 GitLab 上测试，没有用真实 kiro 跑一次项目接入（上线条件之一，留到 P4 收尾时做）。
+- 合并器在真实 GitLab 上合并最终 MR：写路径测试已覆盖按 sha 合并，但端到端需求 #50 因没有 runner 停在 pipeline 等待（P4 端到端已合并，见 C.11）。
+- 项目接入和每月巡检 issue 只在假 GitLab 上测试，没有用真实 kiro 跑一次项目接入（P4 端到端已跑，见 C.11）。
 - 审批记录接口（附录 D.2）仍待 P4。
 
 ### C.11 P4 实现与测试结果
@@ -1240,12 +1240,28 @@ P4 只新增，不删除旧代码（决策 64）。新流程只对 GitLab 项目
 - web-frontend：vitest 50 个文件、345 个测试全部通过，新增 25 个（`ApprovalPanel` 5、`HarnessSettingsEditor` 4、`NewRequirementPage` 6、`InboxPage` 3、`RequirementDetailPage` 7）；`npm run build` 通过。
 - `cargo fmt --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过。
 
+**真实端到端**（GitLab CE 19.5.3 上的 symphony_e2e_test_repo；本机运行 web-platform、rust-platform 和 kiro-cli；页面操作由 Playwright 驱动，用账号密码真实登录）：
+- 准备：实例上没有 runner。P3 遗留的 MR !12 的 pipeline pending 约 1 小时 44 分钟后，GitLab 以 `stuck_pending_no_matching_runners` 把 job 判为失败。删除测试仓库的 `.gitlab-ci.yml`，关闭 #50 和 !12。之后的 MR 都没有 pipeline，合并器跳过第 5 项。
+- 项目接入：在 web-platform 中创建项目后，自动建了项目接入 issue #53（`track:fast`）。harness 一次运行写出 `docs/architecture.md` 和 `AGENTS.md`，最终 MR !13 的描述中有合规检查清单和验证证据。合并器发现改动了 `AGENTS.md`，评论第 9 项并转入 Merge Review。Symphony 用户 zimei10525（GitLab Maintainer）在需求详情页确认后，合并器合并。Symphony 管理员 admin 不是 GitLab 成员，收件箱中显示"你不是这一关的审批人"。
+- 需求 #54（`track:full`）：在新建需求页面手工填写草稿（LLM 不可用，见下），提交后生成准入检查评论，相似 issue 中找到了 #50。G1、G2 在需求详情页批准，spec 一次运行完成。第一次 plan 拆成 2 个 Task；G3 要求修改"拆成 3 个 Task"后，第二次 plan 拆成 #55、#57、#56，G3 批准。开发阶段一次运行（约 10 分钟，10.4 credit）完成 3 个 Task MR（!14、!15、!16，测试先行的提交带 `Symphony-Test` trailer），都合入集成分支。最终 MR !17 由合并器按 head sha 合并，#54 关闭，收件箱出现"已合并"通知。默认分支上 #54 只有一次合并（`5e2d194`）；新克隆的 main 上 `python3 -m unittest discover -s tests` 的 5 个用例通过。
+- 从提需求到合并只在 Symphony 页面操作，没有打开 GitLab 页面。详情页显示 Task 树、MR、集成分支、4 次运行共 14.15 credit 的运行记录、审批记录和需求事件（提交、3 次批准、1 次要求修改）。
+- 在真实 GitLab 上核实的接口：子 Task 的 GraphQL 查询（含 label）；`members/all?query=`（Merge Review 的 Maintainer 判断）；`uploads`（返回 `/uploads/<secret>/<文件名>` 的 markdown 链接）；`repository/compare` 的落后数（21，与 `git rev-list --count` 一致）；`HEAD repository/files` 的 `X-Gitlab-Blob-Id`（与 `git rev-parse main:docs/architecture.md` 一致）。
+
+**端到端发现并修复的问题**（都先写测试并确认失败）：
+- 合并器查找 `Symphony-Test` trailer 时按字节截取每行提交说明。中文行在截取位置不是字符边界，rust-platform 主线程 panic，自动重启 3 次后被标为失败（`non_ascii_commit_lines_are_not_trailers`）。
+- 页面把 HTML 注释（模板占位、`<!-- symphony:... -->` 标记）当作文字显示。GitLab 会隐藏它们，Markdown 预览现在也隐藏，代码块中的保留。
+- 需求 issue 都用项目 token 创建，列表和详情页把 token 账户显示为提出人。现在显示在 Symphony 中提交需求的人（`the_submitter_is_shown_as_author_not_the_token_account`）。
+- Merge Review 面板没有显示受保护路径（4.1 节要求）。现在显示合并器最近一条 `merge-check` 评论，并给出每个最终 MR 的 diff 链接（`merge_review_detail_shows_why_the_merger_stopped`）。
+- 已合并的需求保留 `Merging` label（Done 就是 issue 关闭），详情页同时显示"合并中"和"已完成"。issue 关闭后不再显示阶段。
+- 修复后：`cargo test --workspace --no-fail-fast` 87 个测试目标，1570 个通过（新增 3 个），1 个失败（仍是基线中的 `partial_clone_checkout_authenticates_lazy_blob_fetch`），69 个忽略；vitest 50 个文件、348 个测试通过（新增 3 个）；`npm run build`、fmt、clippy 通过。
+
 **尚未覆盖**：
-- 第 10.2 节的检查点"从提需求到需求合并，全程不需要打开 GitLab 页面"还没有在真实 GitLab 上跑：测试项目唯一的 runner 已经 stale，最终 MR 的 pipeline 不会开始。
-- 没有用真实 LLM 跑过新建需求对话和准入检查，只用了按脚本回复的假服务。
-- 真实 GitLab 上尚未核实的接口：子 Task 查询中嵌套的 label 部件、`members/all?query=`、`uploads`、`repository/compare` 的落后数、`HEAD repository/files` 的 `X-Gitlab-Blob-Id`。
+- 本机环境中的 Azure OpenAI key 无效（返回 401），新建需求对话、准入检查的 AI 判断和告警信号起草仍只用按脚本回复的假服务测过。AI 失败时，准入检查评论中写的是失败原因。
+- 项目有 `.gitlab-ci.yml` 而实例没有 runner 时：pipeline 先 pending 一到两个小时，期间合并器只写 info 日志，收件箱看不到；之后 job 以 `stuck_pending_no_matching_runners` 失败，合并器按第 5 项退回并计一次失败，harness 无法修复，会反复失败直到 `symphony/failed`。目前接入的项目需要删除 CI 配置。
+- rust-platform 的 orchestrator 主循环中出现 panic 时整个服务退出（本次 trailer 问题即如此），没有按需求隔离。
 - 已有的普通 GitLab issue 没有"转为需求"的入口，只能通过新建需求页面或打上阶段 label 进入流程。
-- 项目接入 issue 的真实运行（上线条件之一）。
+- 本机 kiro-cli 加载了 `~/.kiro/steering` 下的用户级 steering，运行记录中有个人配置告警。上线条件要求在干净的部署机器上核对。
+- web-platform 生成的 GitLab WORKFLOW 仍带旧的 `codex` 和 `validation.gate` 段。rust-platform 不读取 `codex`；validation gate 只在运行以 Human Review、Testing 结束时生效，新流程不会这样结束。两者在 P5 删除。
 
 ## 附录 D：标记、接口与配置约定
 
