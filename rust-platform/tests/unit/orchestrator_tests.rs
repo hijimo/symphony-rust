@@ -193,11 +193,7 @@ mod should_dispatch {
 
         // Check blocker rules for specific states
         let state_key = state.replace("workflow::", "");
-        if blocker_check_states.contains(&state_key) && !issue.blocked_by.is_empty() {
-            return false;
-        }
-
-        true
+        !blocker_check_states.contains(&state_key) || issue.blocked_by.is_empty()
     }
 
     #[test]
