@@ -137,9 +137,11 @@ async fn spawned_worker_gets_the_harness_token_and_its_account() {
     let script_path = bin_dir.path().join("fake-symphony.sh");
     {
         let mut script = std::fs::File::create(&script_path).unwrap();
+        // The workflow is copied before the environment appears, so the
+        // test may read both once `env.txt` exists.
         writeln!(
             script,
-            "#!/bin/sh\n/usr/bin/env > '{0}.tmp' && mv '{0}.tmp' '{0}'\ncp WORKFLOW.md '{0}.workflow'\nsleep 5\n",
+            "#!/bin/sh\ncp WORKFLOW.md '{0}.workflow'\n/usr/bin/env > '{0}.tmp' && mv '{0}.tmp' '{0}'\nsleep 5\n",
             env_out.display(),
         )
         .unwrap();
