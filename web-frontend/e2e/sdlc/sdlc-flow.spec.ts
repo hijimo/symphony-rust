@@ -102,8 +102,12 @@ test.describe.serial('AI-native SDLC document flow', () => {
     test.skip(!projectId, 'setup test did not create a project');
     await login(page);
     await page.goto(`/projects/${projectId}/kanban`);
+    // GitLab projects use the requirement flow carried by issues (harness
+    // refactor P4); 新建需求 opens that page. The document flow below stays
+    // for GitHub and Gitea until P5 and is reached by its URL here.
     await page.getByRole('button', { name: '新建需求' }).click();
-    await page.waitForURL(`**/projects/${projectId}/changes/new`);
+    await page.waitForURL(`**/projects/${projectId}/requirements/new`);
+    await page.goto(`/projects/${projectId}/changes/new`);
     // The title is derived from the first sentence of the idea.
     await page.getByLabel('想法').fill('理赔进度。客户想在门户里看到理赔进度');
     await page.getByRole('button', { name: '创建并进入工作台' }).click();

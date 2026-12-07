@@ -87,18 +87,22 @@ test('external signal → 运维 → incident intent at G1', async ({ page }) =>
   await expect(card).toContainText('触发 2 次');
   await expect(card).toContainText('严重');
 
+  // GitLab projects create a requirement issue (harness refactor P4,
+  // decision 62). No LLM is configured here, so the draft is the bug
+  // template plus the evidence and stays at Intent for a person to finish.
   await card.getByRole('button', { name: '生成 intent' }).click();
-  await page.waitForURL(/\/changes\/\d+$/, { timeout: 120_000 });
-  const iid = page.url().match(/\/changes\/(\d+)$/)![1];
-  await expect(page.getByTestId('flow-state')).toHaveText('待审 intent（G1）', { timeout: 60_000 });
-  await expect(page.getByTestId('markdown-preview')).toContainText('结账接口 5xx，08:00 起');
-  await expect(page.getByText('是否需要先止血、由谁负责？', { exact: false })).toBeVisible();
+  await page.waitForURL(/\/requirements\/\d+$/, { timeout: 120_000 });
+  const iid = page.url().match(/\/requirements\/(\d+)$/)![1];
+  await expect(page.getByText('起草 intent').first()).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText('外部数据', { exact: false }).first()).toBeVisible();
+  await expect(page.getByText('结账接口 5xx 激增', { exact: false }).first()).toBeVisible();
 
   const gl = (await (await fetch(`${gitlabUrl()}/__state`)).json()) as {
     issues: Record<string, Record<string, { labels: string[]; description: string | null }>>;
   };
   const issue = gl.issues[slug][iid];
-  expect(issue.labels).toEqual(expect.arrayContaining(['source:signal', 'track:full', 'doc:intent-review']));
+  expect(issue.labels).toEqual(expect.arrayContaining(['source:signal', 'track:full', 'type/bug', 'doc:intent']));
+  expect(issue.description).toContain('## 证据');
   expect(issue.description).toContain('https://grafana.local/d/checkout');
 
   await page.goto(`/projects/${projectId}/kanban`);
