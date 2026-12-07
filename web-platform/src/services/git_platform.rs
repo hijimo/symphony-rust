@@ -305,6 +305,17 @@ pub trait GitPlatformClient: Send + Sync {
     ) -> Result<MergeReadiness, GitPlatformError> {
         Err(unsupported("merge_readiness"))
     }
+
+    /// Whether `path` exists on `git_ref` (branch, tag or commit).
+    async fn file_exists(
+        &self,
+        _token: &str,
+        _project_path: &str,
+        _git_ref: &str,
+        _path: &str,
+    ) -> Result<bool, GitPlatformError> {
+        Err(unsupported("file_exists"))
+    }
 }
 
 /// Aggregated CI state of an MR's head commit.

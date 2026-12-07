@@ -13,9 +13,9 @@ use utoipa_swagger_ui::SwaggerUi;
 use crate::auth::middleware::{jwt_auth, require_admin};
 use crate::handlers::{
     admin_config, admin_users, ai_generate, alerts, auth, change_docs, concurrency, contributors,
-    gate_approvers, issue_mrs, issues, kanban, merge_requests, network_proxy, org_config, overview,
-    project_members, project_repos, project_service, project_workflow, projects, signals,
-    token_validation, user_profile,
+    gate_approvers, internal_api, issue_mrs, issues, kanban, merge_requests, network_proxy,
+    org_config, overview, project_members, project_repos, project_service, project_workflow,
+    projects, requirements, signals, token_validation, user_profile,
 };
 use crate::AppState;
 
@@ -161,6 +161,10 @@ pub fn create_router_with_static_dir(state: AppState, static_dir: Option<PathBuf
         // Project CRUD
         .route("/api/projects", get(projects::list_projects))
         .route("/api/projects", post(projects::create_project))
+        .route(
+            "/api/projects/{id}/onboarding-issue",
+            post(projects::open_onboarding_issue),
+        )
         .route("/api/projects/{id}", get(projects::get_project))
         .route("/api/projects/{id}", put(projects::update_project))
         .route("/api/projects/{id}", delete(projects::delete_project))
@@ -315,6 +319,98 @@ pub fn create_router_with_static_dir(state: AppState, static_dir: Option<PathBuf
             "/api/projects/{id}/gate-approvers",
             get(gate_approvers::get_gate_approvers).put(gate_approvers::put_gate_approvers),
         )
+        // Requirement flow carried by GitLab issues (harness refactor §3, §4).
+        .route(
+            "/api/projects/{id}/requirements",
+            get(requirements::list).post(requirements::submit),
+        )
+        .route(
+            "/api/projects/{id}/requirements/new/context",
+            get(requirements::new_context),
+        )
+        .route(
+            "/api/projects/{id}/requirements/new/similar",
+            get(requirements::similar),
+        )
+        .route(
+            "/api/projects/{id}/requirements/new/chat",
+            post(requirements::chat),
+        )
+        .route(
+            "/api/projects/{id}/requirements/new/upload",
+            post(requirements::upload).layer(axum::extract::DefaultBodyLimit::max(
+                crate::sdlc::requirement::intent::MAX_UPLOAD + 1024,
+            )),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/resubmit",
+            post(requirements::resubmit),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/admission",
+            post(requirements::admission),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}",
+            get(requirements::detail),
+        )
+        .route(
+            "/api/projects/{id}/resume-dispatch",
+            post(requirements::resume_dispatch),
+        )
+        .route("/api/inbox", get(requirements::inbox))
+        .route(
+            "/api/projects/{id}/harness-settings",
+            get(requirements::get_harness_settings).put(requirements::put_harness_settings),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/review",
+            get(requirements::review),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/approve",
+            post(requirements::approve),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/request-changes",
+            post(requirements::request_changes),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/reject",
+            post(requirements::reject),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/accept-change",
+            post(requirements::accept_change),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/send-back",
+            post(requirements::send_back),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/cancel",
+            post(requirements::cancel),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/integration-branch",
+            delete(requirements::delete_integration_branch),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/merge-confirm",
+            post(requirements::merge_confirm),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/merge-send-back",
+            post(requirements::merge_send_back),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/retry",
+            post(requirements::retry),
+        )
+        .route(
+            "/api/projects/{id}/requirements/{iid}/answer",
+            post(requirements::answer),
+        )
         .route("/api/projects/{id}/changes/{iid}", get(change_docs::get))
         .route(
             "/api/projects/{id}/changes/{iid}/workspace",
@@ -432,6 +528,14 @@ pub fn create_router_with_static_dir(state: AppState, static_dir: Option<PathBuf
             crate::signals::MAX_BODY_BYTES,
         ));
 
+    // rust-platform's internal API (per-project bearer token, no JWT).
+    let internal_routes = Router::new()
+        .route("/internal/v1/approvals", get(internal_api::approvals))
+        .route(
+            "/internal/v1/approvals/invalidate",
+            post(internal_api::invalidate),
+        );
+
     // Phase 4: SSE endpoint (uses ticket auth, no JWT middleware)
     let sse_routes = Router::new().route(
         "/api/admin/concurrency/events",
@@ -448,6 +552,7 @@ pub fn create_router_with_static_dir(state: AppState, static_dir: Option<PathBuf
         .merge(sse_routes)
         .merge(workbench_ws_routes)
         .merge(ingest_routes)
+        .merge(internal_routes)
         .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
         .with_state(state);
 

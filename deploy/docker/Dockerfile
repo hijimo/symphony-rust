@@ -10,6 +10,8 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock ./
 COPY rust-platform/ rust-platform/
 COPY web-platform/ web-platform/
+# rust-platform embeds the default organization rules.
+COPY deploy/org-config-template/ deploy/org-config-template/
 
 RUN cargo build --release -p web-platform -p symphony-platform
 

@@ -19,6 +19,9 @@ import MrDetailPage from './pages/projects/MrDetailPage';
 import OverviewKanbanPage from './pages/OverviewKanbanPage';
 import { lazy, Suspense } from 'react';
 import NewChangePage from './pages/projects/NewChangePage';
+import InboxPage from './pages/InboxPage';
+import NewRequirementPage from './pages/projects/NewRequirementPage';
+import RequirementDetailPage from './pages/projects/RequirementDetailPage';
 
 const WorkbenchPage = lazy(() => import('./pages/projects/WorkbenchPage'));
 
@@ -44,6 +47,10 @@ const router = createBrowserRouter([
         element: <OverviewKanbanPage />,
       },
       {
+        path: 'inbox',
+        element: <InboxPage />,
+      },
+      {
         path: 'projects',
         element: <ProjectListPage />,
       },
@@ -66,6 +73,14 @@ const router = createBrowserRouter([
       {
         path: 'projects/:id/changes/new',
         element: <NewChangePage />,
+      },
+      {
+        path: 'projects/:id/requirements/new',
+        element: <NewRequirementPage />,
+      },
+      {
+        path: 'projects/:id/requirements/:iid',
+        element: <RequirementDetailPage />,
       },
       {
         path: 'projects/:id/changes/:iid',

@@ -17,6 +17,8 @@ pub struct ForceKilledEntry {
     pub issue_id: String,
     pub identifier: String,
     pub attempt: u32,
+    pub reason: Option<crate::models::CancelReason>,
+    pub stage: Option<crate::stage::Stage>,
 }
 
 /// Result of tracker state reconciliation for a single issue.
@@ -73,6 +75,7 @@ pub fn reconcile_stalled_runs(
             // First stall detection: send cancel signal
             entry.cancel_token.cancel();
             entry.cancel_sent_at = Some(Instant::now());
+            entry.cancel_reason = Some(crate::models::CancelReason::Stall);
             tracing::warn!(
                 issue_id = %issue_id,
                 identifier = %entry.identifier,
@@ -97,6 +100,8 @@ pub fn reconcile_stalled_runs(
                 issue_id: issue_id.clone(),
                 identifier: entry.identifier.clone(),
                 attempt: entry.retry_attempt.unwrap_or(0),
+                reason: entry.cancel_reason,
+                stage: entry.stage,
             });
             // Note: claimed is NOT removed here; schedule_retry will maintain it
         }

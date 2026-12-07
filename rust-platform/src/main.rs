@@ -158,6 +158,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // root, so directories of issues that are running elsewhere are kept.
     symphony_platform::agent::validation::cleanup_e2e_idle(&service_config.workspace_root);
 
+    // Run records are kept 30 days (design §5.8).
+    symphony_platform::agent::run_record::RunStore::new(&service_config.workspace_root)
+        .prune(symphony_platform::agent::run_record::RETENTION);
+
+    // End harness and terminal process groups left by a crashed instance
+    // before anything is dispatched (design §5.4).
+    let reaped =
+        symphony_platform::agent::terminal::reap_leftover_groups(&service_config.workspace_root)
+            .await;
+    if reaped > 0 {
+        tracing::warn!(
+            groups = reaped,
+            "ended process groups left by an earlier run"
+        );
+    }
+
     // Startup workspace cleanup (SPEC Section 8.6)
     // In a full integration, terminal issue identifiers would come from the tracker.
     // For now, call with empty list to establish the pattern.
@@ -208,7 +224,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     // 13. Build the Orchestrator
-    let stall_timeout_ms = service_config.codex.stall_timeout_ms;
+    let stall_timeout_ms = service_config.harness.stall_timeout_ms;
     let max_retry_backoff_ms = service_config.max_retry_backoff_ms;
     let mut orchestrator = Orchestrator::new(
         dispatch_config,
@@ -268,6 +284,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ));
                     orchestrator.set_tracker(tracker);
                     tracing::info!("GitLab tracker wired into orchestrator");
+                    match build_flow_context(&service_config) {
+                        Ok(flow) => {
+                            orchestrator.set_flow(flow);
+                            tracing::info!("requirement flow enabled");
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "failed to build the GitLab flow client; requirement flow disabled")
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "Failed to create GitLab adapter, dispatch disabled");
@@ -339,6 +364,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .send(ModelOrchestratorEvent::ForceRefresh)
                             .await;
                     }
+                    OrchestratorEvent::ResumeDispatch => {
+                        let _ = orch_event_tx
+                            .send(ModelOrchestratorEvent::ResumeDispatch)
+                            .await;
+                    }
                 }
             }
         });
@@ -363,12 +393,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
 
         let cancel_for_server = cancel.clone();
+        let runs =
+            symphony_platform::agent::run_record::RunStore::new(&service_config.workspace_root);
         tokio::spawn(async move {
             let shutdown = async move {
                 cancel_for_server.cancelled().await;
             };
-            if let Err(e) =
-                server::start_http_server_with_shutdown(port, query_tx, event_tx, shutdown).await
+            if let Err(e) = server::start_http_server_with_shutdown(
+                port,
+                query_tx,
+                event_tx,
+                Some(Arc::new(runs)),
+                shutdown,
+            )
+            .await
             {
                 tracing::error!(error = %e, "HTTP server failed");
             }
@@ -405,6 +443,112 @@ fn resolve_workflow_path(cli: &Cli) -> PathBuf {
 
     // Default
     PathBuf::from(DEFAULT_WORKFLOW_FILE)
+}
+
+/// GitLab requirement flow: flow API, persistent issue state, tunables.
+fn build_flow_context(
+    service_config: &ServiceConfig,
+) -> Result<Arc<symphony_platform::orchestrator::FlowContext>, symphony_platform::flow::FlowError> {
+    use symphony_platform::orchestrator::{FlowContext, FlowSettings};
+    let api = symphony_platform::flow::GitlabFlowApi::new(
+        &service_config.tracker_endpoint,
+        &service_config.tracker_api_key,
+        &service_config.tracker_project_slug,
+    )?;
+    use symphony_platform::flow::approvals::{
+        ApprovalSource, HttpApprovalSource, MissingApprovalSource, OpenApprovalSource,
+    };
+    let harness = &service_config.harness;
+    let approvals: Arc<dyn ApprovalSource> = if !service_config.gate.enforce {
+        Arc::new(OpenApprovalSource)
+    } else {
+        match (
+            std::env::var("SYMPHONY_WEB_URL")
+                .ok()
+                .filter(|v| !v.is_empty()),
+            std::env::var("SYMPHONY_INTERNAL_TOKEN")
+                .ok()
+                .filter(|v| !v.is_empty()),
+        ) {
+            (Some(url), Some(token)) => match HttpApprovalSource::new(&url, &token) {
+                Ok(source) => Arc::new(source),
+                Err(e) => {
+                    tracing::error!(error = %e, "approval source unavailable; nothing will be dispatched");
+                    Arc::new(MissingApprovalSource)
+                }
+            },
+            _ => {
+                tracing::error!(
+                    "SYMPHONY_WEB_URL / SYMPHONY_INTERNAL_TOKEN not set; nothing will be dispatched"
+                );
+                Arc::new(MissingApprovalSource)
+            }
+        }
+    };
+    // Writable repositories (merge order: `merge_after` first).
+    let mut repos = merge_order(&service_config.workspace_repos);
+    if repos.is_empty() {
+        repos.push(
+            service_config
+                .workspace_single_repo
+                .as_ref()
+                .map(|s| s.slug.clone())
+                .unwrap_or_else(|| service_config.tracker_project_slug.clone()),
+        );
+    }
+    Ok(Arc::new(FlowContext {
+        api: Arc::new(api),
+        approvals,
+        store: Arc::new(symphony_platform::flow::IssueStateStore::new(
+            &service_config.workspace_root,
+        )),
+        project: service_config.tracker_project_slug.clone(),
+        repos,
+        settings: FlowSettings {
+            max_consecutive_failures: harness.max_consecutive_failures,
+            max_no_progress_runs: harness.max_no_progress_runs,
+            login_check_command: harness.login_check_command.clone(),
+            login_check_env: symphony_platform::agent::harness_env::current_harness_env(&[]),
+            fast_labels: service_config.gate.fast_labels.clone(),
+            protected_paths: {
+                let mut paths = FlowSettings::default().protected_paths;
+                paths.extend(service_config.gate.protected_paths.iter().cloned());
+                paths
+            },
+            // web-platform passes the harness token's account (design §6.1).
+            harness_user: std::env::var("SYMPHONY_HARNESS_USER")
+                .ok()
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty()),
+            ..FlowSettings::default()
+        },
+    }))
+}
+
+/// Slugs of the writable repositories, each after the ones in its
+/// `merge_after` (design §6.2).
+fn merge_order(specs: &[symphony_platform::config::repos::RepoSpec]) -> Vec<String> {
+    let writable: Vec<_> = specs.iter().filter(|r| r.writable()).collect();
+    let mut placed: Vec<&str> = Vec::new();
+    let mut order = Vec::new();
+    while order.len() < writable.len() {
+        let next = writable.iter().find(|r| {
+            !placed.contains(&r.alias.as_str())
+                && r.merge_after.iter().all(|a| {
+                    placed.contains(&a.as_str()) || !writable.iter().any(|w| &w.alias == a)
+                })
+        });
+        // A cycle: keep the configured order for the rest.
+        let r = next.copied().unwrap_or_else(|| {
+            *writable
+                .iter()
+                .find(|r| !placed.contains(&r.alias.as_str()))
+                .expect("unplaced repository")
+        });
+        placed.push(&r.alias);
+        order.push(r.slug.clone());
+    }
+    order
 }
 
 fn build_platform_config(

@@ -483,6 +483,24 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// `GET|HEAD /repository/files/:path?ref=` against the bare repository.
+async fn repo_file(
+    State(st): State<GS>,
+    AxPath((_p, file)): AxPath<(String, String)>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<Value>, StatusCode> {
+    let bare = st
+        .bare
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let branch = q.get("ref").cloned().unwrap_or_else(|| "main".into());
+    read_branch_file(&bare, &branch, &file)
+        .map(|_| Json(json!({"file_path": file, "ref": branch})))
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
 pub async fn spawn_fake_gitlab(st: GS) -> String {
     let app = Router::new()
         .route("/api/v4/projects/{p}", get(get_project))
@@ -523,6 +541,7 @@ pub async fn spawn_fake_gitlab(st: GS) -> String {
             "/api/v4/projects/{p}/merge_requests/{iid}/closes_issues",
             get(|| async { Json(json!([])) }),
         )
+        .route("/api/v4/projects/{p}/repository/files/{f}", get(repo_file))
         .with_state(st);
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -703,6 +722,8 @@ pub struct SdlcApp {
     pub client: Client,
     pub token: String,
     pub repo: SqliteRepository,
+    /// The app's state, for calling background jobs directly.
+    pub state: AppState,
     pub gitlab: GS,
     pub gitlab_url: String,
     pub project_id: i64,
@@ -721,6 +742,8 @@ pub struct Opts {
     pub codex_script: Option<String>,
     /// `SYMPHONY_DOC_AGENT_MAX_SESSIONS` of the test app.
     pub max_sessions: usize,
+    /// `symphony_issues.enabled` (onboarding and audit issues, design §8.3).
+    pub symphony_issues: bool,
 }
 
 impl Default for Opts {
@@ -729,6 +752,7 @@ impl Default for Opts {
             multi_repo: false,
             codex_script: Some(FAKE_CODEX.to_string()),
             max_sessions: 4,
+            symphony_issues: false,
         }
     }
 }
@@ -774,6 +798,19 @@ impl SdlcApp {
         let db_path = dir.path().join("test.db");
         let pool = init_pool(db_path.to_str().unwrap());
         let repo = SqliteRepository::new(pool);
+        web_platform::repository::SystemConfigRepository::update_system_configs(
+            &repo,
+            &[(
+                web_platform::sdlc::symphony_issues::KEY_ENABLED,
+                if opts.symphony_issues {
+                    "true"
+                } else {
+                    "false"
+                },
+            )],
+        )
+        .await
+        .unwrap();
         let hash = hash_password("admin123").unwrap();
         let admin = repo
             .create_user("admin", &hash, Some("Administrator"), "admin")
@@ -847,6 +884,7 @@ impl SdlcApp {
             platform_host_semaphores: Arc::new(PlatformHostSemaphores::new(5)),
             runtime_state: runtime.clone(),
         };
+        let app_state = state.clone();
         let app = create_router(state).into_make_service_with_connect_info::<SocketAddr>();
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("http://{}", l.local_addr().unwrap());
@@ -893,6 +931,7 @@ impl SdlcApp {
             client,
             token,
             repo,
+            state: app_state,
             gitlab,
             gitlab_url,
             project_id,

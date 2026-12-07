@@ -51,34 +51,37 @@ impl AiServiceConfig {
     /// Load configuration from environment variables.
     /// Returns None if the required env vars are not set (AI feature disabled).
     pub fn from_env() -> Option<Self> {
-        let base_url = std::env::var("AZURE_OPENAI_BASEURL").ok()?;
-        let api_key = std::env::var("AZURE_OPENAI_API_KEY").ok()?;
-        let model = std::env::var("AZURE_OPENAI_MODEL").unwrap_or_else(|_| "gpt-5.5".to_string());
-        let model_family = std::env::var("AI_MODEL_FAMILY")
-            .ok()
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// `AI_BASE_URL`, `AI_API_KEY` and `AI_MODEL` name any OpenAI-compatible
+    /// service (base URL ending in `/v1`) or an Azure OpenAI resource. The
+    /// older `AZURE_OPENAI_*` names are read when the new ones are unset.
+    /// Empty values count as unset.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let var = |new: &str, old: &str| {
+            [new, old]
+                .into_iter()
+                .filter_map(&get)
+                .map(|v| v.trim().to_string())
+                .find(|v| !v.is_empty())
+        };
+        let base_url = var("AI_BASE_URL", "AZURE_OPENAI_BASEURL")?;
+        let api_key = var("AI_API_KEY", "AZURE_OPENAI_API_KEY")?;
+        let model = var("AI_MODEL", "AZURE_OPENAI_MODEL").unwrap_or_else(|| "gpt-5.5".to_string());
+        let number = |k: &str, default: u32| get(k).and_then(|v| v.parse().ok()).unwrap_or(default);
+        let model_family = get("AI_MODEL_FAMILY")
             .and_then(|v| AiModelFamily::from_env_value(&v))
             .unwrap_or_else(|| AiModelFamily::infer_from_model(&model));
-        let max_tokens = std::env::var("AI_MAX_TOKENS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4096);
-        let rate_limit_per_minute = std::env::var("AI_RATE_LIMIT_PER_MINUTE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10);
-        let global_rate_limit_per_minute = std::env::var("AI_GLOBAL_RATE_LIMIT_PER_MINUTE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(30);
 
         Some(Self {
             base_url,
             api_key,
             model,
             model_family,
-            max_tokens,
-            rate_limit_per_minute,
-            global_rate_limit_per_minute,
+            max_tokens: number("AI_MAX_TOKENS", 4096),
+            rate_limit_per_minute: number("AI_RATE_LIMIT_PER_MINUTE", 10),
+            global_rate_limit_per_minute: number("AI_GLOBAL_RATE_LIMIT_PER_MINUTE", 30),
         })
     }
 }
@@ -179,7 +182,7 @@ impl AiRateLimiter {
     }
 }
 
-/// The AI service client for Azure OpenAI.
+/// Chat completions client for an OpenAI-compatible service or Azure OpenAI.
 pub struct AiService {
     pub config: AiServiceConfig,
     pub http: Client,
@@ -318,7 +321,7 @@ impl AiService {
             return Err(format!(
                 "AI 服务返回错误 {}: {}",
                 status,
-                &body[..body.len().min(200)]
+                body.chars().take(200).collect::<String>()
             ));
         }
 
@@ -569,6 +572,155 @@ fn parse_sse_event(event: &str) -> Option<AiStreamChunk> {
         }
     }
     None
+}
+
+// ==================== Chat with tools (non-streaming) ====================
+
+/// A function call the model asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// JSON text as the model wrote it.
+    pub arguments: String,
+}
+
+/// One assistant turn of [`AiService::chat`].
+#[derive(Debug, Clone, Default)]
+pub struct ChatReply {
+    pub content: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+impl ChatReply {
+    /// The assistant message to append to the conversation.
+    pub fn message(&self) -> serde_json::Value {
+        let mut m = serde_json::json!({"role": "assistant", "content": self.content});
+        if !self.tool_calls.is_empty() {
+            m["tool_calls"] = serde_json::Value::Array(
+                self.tool_calls
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({"id": c.id, "type": "function",
+                            "function": {"name": c.name, "arguments": c.arguments}})
+                    })
+                    .collect(),
+            );
+        }
+        m
+    }
+}
+
+impl AiService {
+    fn endpoint(&self) -> (String, &'static str, String, Option<String>) {
+        let base = self.config.base_url.trim_end_matches('/');
+        if base.ends_with("/v1") {
+            (
+                format!("{base}/chat/completions"),
+                "Authorization",
+                format!("Bearer {}", self.config.api_key),
+                Some(self.config.model.clone()),
+            )
+        } else {
+            (
+                format!(
+                    "{base}/openai/deployments/{}/chat/completions?api-version=2024-10-21",
+                    self.config.model
+                ),
+                "api-key",
+                self.config.api_key.clone(),
+                None,
+            )
+        }
+    }
+
+    /// One non-streaming chat completion. `messages` are OpenAI chat
+    /// messages (system, user, assistant with `tool_calls`, tool); `tools`
+    /// are function definitions, empty for plain text.
+    pub async fn chat(
+        &self,
+        proxy_config: &EffectiveProxyConfig,
+        messages: &[serde_json::Value],
+        tools: &[serde_json::Value],
+    ) -> Result<ChatReply, String> {
+        let http = proxy_config
+            .apply_to_reqwest_builder(Client::builder())
+            .map_err(|e| format!("AI proxy config failed: {}", e))?;
+        let http = ai_client_builder(http)
+            .build()
+            .map_err(|e| format!("AI HTTP client build failed: {}", e))?;
+        let (url, header, value, model) = self.endpoint();
+        let mut body = serde_json::json!({"messages": messages, "stream": false});
+        if let Some(m) = model {
+            body["model"] = serde_json::json!(m);
+        }
+        let limit = TokenLimit::for_family(self.config.model_family, self.config.max_tokens);
+        if let Some(v) = limit.max_tokens {
+            body["max_tokens"] = serde_json::json!(v);
+        }
+        if let Some(v) = limit.max_completion_tokens {
+            body["max_completion_tokens"] = serde_json::json!(v);
+        }
+        if let Some(t) = SamplingOptions::for_family(self.config.model_family).temperature {
+            body["temperature"] = serde_json::json!(t);
+        }
+        if !tools.is_empty() {
+            body["tools"] = serde_json::Value::Array(tools.to_vec());
+            body["tool_choice"] = serde_json::json!("auto");
+        }
+        let send = http
+            .post(&url)
+            .header(header, &value)
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send();
+        let response = tokio::time::timeout(self.response_header_timeout, send)
+            .await
+            .map_err(|_| "AI 服务响应超时，请重试".to_string())?
+            .map_err(|e| format!("AI 服务请求失败: {e}"))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(format!(
+                "AI 服务返回错误 {status}: {}",
+                text.chars().take(200).collect::<String>()
+            ));
+        }
+        let v: serde_json::Value = tokio::time::timeout(Duration::from_secs(180), response.json())
+            .await
+            .map_err(|_| "AI 服务响应超时，请重试".to_string())?
+            .map_err(|e| format!("AI 服务返回无法解析：{e}"))?;
+        let message = &v["choices"][0]["message"];
+        if message.is_null() {
+            return Err("AI 服务没有返回内容".to_string());
+        }
+        let tool_calls = message["tool_calls"]
+            .as_array()
+            .map(|calls| {
+                calls
+                    .iter()
+                    .map(|c| ToolCall {
+                        id: c["id"].as_str().unwrap_or_default().to_string(),
+                        name: c["function"]["name"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                        arguments: match &c["function"]["arguments"] {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(ChatReply {
+            content: message["content"]
+                .as_str()
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty()),
+            tool_calls,
+        })
+    }
 }
 
 // ==================== Request/Response types ====================
@@ -922,5 +1074,88 @@ mod tests {
         });
 
         format!("http://{}", addr)
+    }
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn neutral_names_configure_any_openai_compatible_service() {
+        let c = AiServiceConfig::from_lookup(lookup(&[
+            (
+                "AI_BASE_URL",
+                "https://dashscope.example/compatible-mode/v1",
+            ),
+            ("AI_API_KEY", "k"),
+            ("AI_MODEL", "qwen-max"),
+            // Old names lose against the new ones.
+            ("AZURE_OPENAI_BASEURL", "https://old.example/openai/v1"),
+            ("AZURE_OPENAI_MODEL", "gpt-5.5"),
+        ]))
+        .expect("configured");
+        assert_eq!(c.base_url, "https://dashscope.example/compatible-mode/v1");
+        assert_eq!(c.api_key, "k");
+        assert_eq!(c.model, "qwen-max");
+        // Not a GPT-5 model: standard `max_tokens` and temperature.
+        assert_eq!(c.model_family, AiModelFamily::Legacy);
+    }
+
+    #[test]
+    fn the_azure_names_still_work() {
+        let c = AiServiceConfig::from_lookup(lookup(&[
+            ("AZURE_OPENAI_BASEURL", "https://r.openai.azure.com"),
+            ("AZURE_OPENAI_API_KEY", "k"),
+        ]))
+        .expect("configured");
+        assert_eq!(c.base_url, "https://r.openai.azure.com");
+        assert_eq!(c.model, "gpt-5.5");
+        assert_eq!(c.model_family, AiModelFamily::Gpt5);
+    }
+
+    #[test]
+    fn empty_values_leave_ai_disabled() {
+        // docker-compose passes `${AI_BASE_URL:-}` as an empty string.
+        assert!(AiServiceConfig::from_lookup(lookup(&[
+            ("AI_BASE_URL", ""),
+            ("AI_API_KEY", "k"),
+            ("AZURE_OPENAI_BASEURL", " "),
+        ]))
+        .is_none());
+        assert!(AiServiceConfig::from_lookup(lookup(&[])).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_error_body_in_chinese_is_cut_without_panicking() {
+        async fn handler() -> (axum::http::StatusCode, String) {
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                "鉴权失败，".repeat(40),
+            )
+        }
+        let app = Router::new().route("/v1/chat/completions", post(handler));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let service = AiService::new(AiServiceConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "k".into(),
+            model: "qwen-max".into(),
+            model_family: AiModelFamily::Legacy,
+            max_tokens: 10,
+            rate_limit_per_minute: 10,
+            global_rate_limit_per_minute: 30,
+        });
+        let err = match service.generate_stream("s", "u").await {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => e,
+        };
+        assert!(err.contains("401") && err.contains("鉴权失败"), "{err}");
     }
 }

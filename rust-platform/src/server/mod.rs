@@ -26,6 +26,7 @@ pub async fn start_http_server(
     let state = AppState {
         query_tx: Arc::new(query_tx),
         event_tx: Arc::new(event_tx),
+        runs: None,
     };
 
     let app: Router = build_router(state);
@@ -44,11 +45,13 @@ pub async fn start_http_server_with_shutdown(
     port: u16,
     query_tx: mpsc::Sender<OrchestratorQuery>,
     event_tx: mpsc::Sender<OrchestratorEvent>,
+    runs: Option<Arc<crate::agent::run_record::RunStore>>,
     shutdown_signal: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let state = AppState {
         query_tx: Arc::new(query_tx),
         event_tx: Arc::new(event_tx),
+        runs,
     };
 
     let app: Router = build_router(state);

@@ -75,7 +75,7 @@ async fn main() {
         Arc::new(AiService::new(config))
     });
     if ai_service.is_none() {
-        info!("AI service not configured (AZURE_OPENAI_BASEURL/API_KEY not set)");
+        info!("AI service not configured (AI_BASE_URL/AI_API_KEY not set)");
     }
 
     let phase3_rate_limiter = Arc::new(Phase3RateLimiter::new());
@@ -297,6 +297,9 @@ async fn main() {
     tokio::spawn(web_platform::services::orphan_mr_scanner::run(
         state.clone(),
     ));
+    // Monthly architecture audit issues (design §8.3).
+    tokio::spawn(web_platform::sdlc::symphony_issues::run(state.clone()));
+    tokio::spawn(web_platform::sdlc::requirement::inbox::run(state.clone()));
 
     let app = create_router_with_static_dir(state, static_dir)
         .layer(cors)

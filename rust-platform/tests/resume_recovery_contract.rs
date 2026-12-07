@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use symphony_platform::agent::{AgentIssue, AgentRunner, IssueStateRefresher};
-use symphony_platform::config::service_config::{CodexConfig, HooksConfig, ServiceConfig};
+use symphony_platform::config::service_config::{HarnessConfig, HooksConfig, ServiceConfig};
 use symphony_platform::config::{ConfigHolder, EffectiveConfig};
 use symphony_platform::models::RetryKind;
 use symphony_platform::models::{Issue, OrchestratorEvent};
@@ -409,12 +409,10 @@ async fn agent_runner_uses_issue_id_keyed_workspace_contract() {
     ));
     let service = ServiceConfig {
         workspace_root: dir.path().to_path_buf(),
-        max_turns: 1,
-        codex: CodexConfig {
+        harness: HarnessConfig {
             command: "exit 42".to_string(),
-            read_timeout_ms: 50,
-            turn_timeout_ms: 200,
-            ..CodexConfig::default()
+            handshake_timeout_ms: 2_000,
+            ..HarnessConfig::default()
         },
         ..ServiceConfig::default()
     };

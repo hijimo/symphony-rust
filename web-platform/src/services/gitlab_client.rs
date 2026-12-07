@@ -1000,6 +1000,30 @@ impl GitPlatformClient for GitLabClient {
             blocker: gitlab_blocker(mr["detailed_merge_status"].as_str()),
         })
     }
+
+    async fn file_exists(
+        &self,
+        token: &str,
+        project_path: &str,
+        git_ref: &str,
+        path: &str,
+    ) -> Result<bool, GitPlatformError> {
+        let url = format!(
+            "{}/api/v4/projects/{}/repository/files/{}?ref={}",
+            self.base_url,
+            Self::encode_project_path(project_path),
+            urlencoding::encode(path),
+            urlencoding::encode(git_ref)
+        );
+        match self
+            .send_ok(self.http.head(&url).header("PRIVATE-TOKEN", token))
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(GitPlatformError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 impl GitLabClient {

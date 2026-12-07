@@ -1,20 +1,29 @@
----
-symphony_template:
-  prompt: |
-    Read the attached intent.md and produce a requirements and design spec for integrating it into the existing codebase. Apply the organization skills (security-policy) and AGENTS.md. Under ## Concerns, list every security or data-protection question with an owner and a resolution. Document the spec fully as spec.md.
-  checklist:
-    - spec 是否解决了 intent 中陈述的问题？
-    - 对外接口是否写明鉴权方式和审计日志？
-    - 涉及个人数据时是否写明数据类别、保存位置和访问控制？
-    - 标出的关注点是否都有负责人和结论？
----
-# Spec: <title>
+<!-- symphony:spec -->
+# Spec：<标题>
 
-## Requirements
-<!-- 需求与验收标准 -->
+## 概述
 
-## Design
-<!-- 如何集成进现有代码库：接口（含鉴权）、数据、交互 -->
+<!-- 一段话：这次改什么，怎么改，对应 intent 的哪些目标 -->
 
-## Concerns
-<!-- 每条一行，写明 owner: <负责人> resolution: <结论>；没有则写“无” -->
+## 需求与验收
+
+<!-- 逐条对应 intent 的验收标准，写清楚可验证的行为。intent 中"待 spec 确认的问题"在这里给出结论 -->
+
+## 设计
+
+<!-- 接口、数据结构、行为的变化；与现有模块如何集成。对外接口写明鉴权方式和审计日志 -->
+
+## 架构影响
+
+<!-- 每项以要修改的文件路径开头，合并器按路径核对。示例：
+- [ ] docs/architecture.md §5 构建块：新增 `exporter` 模块，职责……
+- [ ] docs/adr/0007-async-export.md：选择异步导出而非同步
+没有影响时只写一行"无"，并说明理由 -->
+
+## 风险与关注点
+
+<!-- 可能弄坏什么；用户数据的类别、保存位置、访问控制和负责人；安全问题。每条写明负责人和结论 -->
+
+## 测试方案
+
+<!-- 哪些测试证明它有效：单元、集成、E2E -->

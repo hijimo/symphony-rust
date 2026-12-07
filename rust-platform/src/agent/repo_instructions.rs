@@ -73,6 +73,12 @@ async fn read_default_branch_doc(repo_dir: &Path, default_branch: &str) -> RepoD
     RepoDoc::Missing
 }
 
+/// The default branch of the repository at `repo_dir` has neither
+/// `AGENTS.override.md` nor `AGENTS.md`. `false` when that cannot be read.
+pub async fn agents_md_missing(repo_dir: &Path, default_branch: &str) -> bool {
+    read_default_branch_doc(repo_dir, default_branch).await == RepoDoc::Missing
+}
+
 /// Truncate to at most `max` bytes on a UTF-8 character boundary.
 fn truncate_utf8(text: &str, max: usize) -> (&str, bool) {
     if text.len() <= max {
@@ -153,7 +159,9 @@ fn render(sources: &[(RepoInstructionSource, RepoDoc)], nonce: &str) -> Option<S
                 "Could not read it from the default branch. Read `{}/AGENTS.md` before you start, if it exists.\n",
                 src.path
             )),
-            RepoDoc::Missing => out.push_str("This repository has no AGENTS.md.\n"),
+            RepoDoc::Missing => out.push_str(
+                "This repository has no AGENTS.md. Follow `.kiro/steering/symphony-fallback.md` for it.\n",
+            ),
         }
     }
     out.push_str(&format!(
@@ -272,6 +280,11 @@ mod tests {
         assert!(out.contains("OVERRIDE"));
         assert!(!out.contains("PLAIN"));
         assert!(out.contains("This repository has no AGENTS.md."));
+        assert!(out.contains("`.kiro/steering/symphony-fallback.md`"));
+        assert!(agents_md_missing(&tmp.path().join("b"), "main").await);
+        assert!(!agents_md_missing(&tmp.path().join("a"), "main").await);
+        // Unreadable (no such branch) is not "missing".
+        assert!(!agents_md_missing(&tmp.path().join("b"), "nope").await);
         assert!(
             !out.contains("RO-SECRET-RULES"),
             "read-only content must not be injected"

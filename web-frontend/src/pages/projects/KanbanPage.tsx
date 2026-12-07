@@ -49,6 +49,7 @@ export default function KanbanPage() {
   const [labelsInput, setLabelsInput] = useState('');
   const [assigneeFilter, setAssigneeFilter] = useState('');
   const [projectName, setProjectName] = useState<string | null>(null);
+  const [projectPlatform, setProjectPlatform] = useState<string | null>(null);
   const [projectNameLoading, setProjectNameLoading] = useState(true);
   const [projectNameError, setProjectNameError] = useState(false);
   const initialFetchDone = useRef(false);
@@ -100,6 +101,7 @@ export default function KanbanPage() {
         if (cancelled) return;
         const name = project.name.trim();
         setProjectName(name || null);
+        setProjectPlatform(project.platform);
       })
       .catch(() => {
         if (cancelled) return;
@@ -250,7 +252,9 @@ export default function KanbanPage() {
             size="small"
             variant="outlined"
             startIcon={<Description />}
-            onClick={() => navigate(`/projects/${id}/changes/new`)}
+            onClick={() =>
+              navigate(projectPlatform === 'gitlab' ? `/projects/${id}/requirements/new` : `/projects/${id}/changes/new`)
+            }
             sx={{ textTransform: 'none', borderRadius: '4px', fontSize: '13px' }}
           >
             新建需求

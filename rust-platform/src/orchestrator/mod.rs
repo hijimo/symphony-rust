@@ -12,9 +12,12 @@
 //! - Assignee routing
 //! - Graceful shutdown
 
+pub mod flow;
 pub mod reconciler;
 pub mod retry;
 pub mod scheduler;
+
+pub use flow::{Alert, FlowContext, FlowSettings, LaunchRequest, RunLauncher};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,7 +31,9 @@ use self::scheduler::{
     is_active_state, is_terminal_state, schedule_immediate_tick, schedule_next_tick,
     should_dispatch, sort_for_dispatch, DispatchConfig,
 };
-use crate::agent::runner::{AgentBlockerRef, AgentIssue, AgentRunner, IssueStateRefresher};
+use crate::agent::runner::{
+    AgentBlockerRef, AgentIssue, AgentRunner, IssueStateRefresher, RunOutcome, RunReport,
+};
 use crate::config::watcher::ConfigHolder;
 use crate::models::{
     current_monotonic_ms, CodexEventUpdate, Issue, LiveSession, OrchestratorEvent,
@@ -69,6 +74,23 @@ pub struct Orchestrator {
     config_holder: Option<Arc<ConfigHolder>>,
     /// Whether dispatch preflight has been validated this session.
     preflight_validated: bool,
+    /// Requirement flow (GitLab); `None` keeps the generic behaviour.
+    flow: Option<Arc<FlowContext>>,
+    /// Starts runs; `None` uses `AgentRunner`.
+    launcher: Option<Arc<dyn RunLauncher>>,
+    /// Set while kiro-cli has no usable login (design §5.6).
+    dispatch_paused: Option<String>,
+    last_login_probe: Option<Instant>,
+    login_probe_running: bool,
+    alerts: flow::AlertMap,
+    /// Username of the GitLab token (agent and Symphony share it).
+    token_user: Option<String>,
+    /// Branch protection results per repository (design §6.1).
+    protection_cache: std::collections::HashMap<String, (Instant, Result<(), String>)>,
+    /// Head SHAs of final MRs first seen without their own pipeline.
+    pipeline_absent_since: std::collections::HashMap<String, Instant>,
+    /// Issues whose handling panicked, and when (paused for a while).
+    panicked: std::collections::HashMap<String, Instant>,
 }
 
 impl Orchestrator {
@@ -98,6 +120,16 @@ impl Orchestrator {
             workspace_mgr: None,
             config_holder: None,
             preflight_validated: false,
+            flow: None,
+            launcher: None,
+            dispatch_paused: None,
+            last_login_probe: None,
+            login_probe_running: false,
+            alerts: Default::default(),
+            token_user: None,
+            protection_cache: Default::default(),
+            pipeline_absent_since: Default::default(),
+            panicked: Default::default(),
         }
     }
 
@@ -165,11 +197,18 @@ impl Orchestrator {
         match event {
             OrchestratorEvent::Tick => self.on_tick().await,
             OrchestratorEvent::WorkerExitNormal { issue_id } => {
-                self.on_worker_exit_normal(&issue_id).await;
+                self.on_worker_report(&issue_id, RunReport::new(RunOutcome::Finished))
+                    .await;
             }
             OrchestratorEvent::WorkerExitAbnormal { issue_id, error } => {
-                self.on_worker_exit_abnormal(&issue_id, &error).await;
+                self.on_worker_report(&issue_id, RunReport::new(RunOutcome::Failed(error)))
+                    .await;
             }
+            OrchestratorEvent::WorkerReport { issue_id, report } => {
+                self.on_worker_report(&issue_id, *report).await;
+            }
+            OrchestratorEvent::LoginProbe { ok } => self.on_login_probe(ok),
+            OrchestratorEvent::ResumeDispatch => self.resume_dispatch("operator request"),
             OrchestratorEvent::CodexUpdate { issue_id, update } => {
                 self.on_codex_update(&issue_id, *update);
             }
@@ -210,124 +249,17 @@ impl Orchestrator {
         // 3. Reconcile Part A: stall detection
         let force_killed = reconcile_stalled_runs(&mut self.state, self.stall_timeout_ms);
         for entry in force_killed {
-            let delay = compute_retry_delay(
-                entry.attempt + 1,
-                &RetryKind::Failure,
-                self.max_retry_backoff_ms,
-            );
-            schedule_retry(
-                &mut self.state,
-                RetrySchedule::new(
-                    &entry.issue_id,
-                    &entry.identifier,
-                    entry.attempt + 1,
-                    RetryKind::Failure,
-                    delay,
-                    Some("stall hard deadline exceeded".to_string()),
-                ),
-                &self.event_tx,
-            );
+            self.on_force_killed(entry).await;
         }
 
-        // 4. Reconciler Part B: terminate workers for terminal/invisible issues (SPEC 8.5)
-        if let Some(tracker) = &self.tracker {
-            let running_ids: Vec<String> = self.state.running.keys().cloned().collect();
-            if !running_ids.is_empty() {
-                match tracker.fetch_issue_states_by_ids(&running_ids).await {
-                    Ok(fresh_issues) => {
-                        let refreshed_states: Vec<(String, String)> = fresh_issues
-                            .iter()
-                            .map(|i| (i.id.clone(), i.state.clone()))
-                            .collect();
-                        let identifiers: Vec<(String, String)> = self
-                            .state
-                            .running
-                            .iter()
-                            .map(|(id, e)| (id.clone(), e.identifier.clone()))
-                            .collect();
-                        let active_states = self.dispatch_config.active_states.clone();
-                        let terminal_states = self.dispatch_config.terminal_states.clone();
+        // 4. Reconciler Part B: stop workers whose issue changed (SPEC 8.5)
+        self.reconcile_running().await;
 
-                        let terminal_state_by_id: std::collections::HashMap<String, String> =
-                            refreshed_states.iter().cloned().collect();
-                        let actions = determine_reconcile_actions(
-                            &running_ids,
-                            &refreshed_states,
-                            &active_states,
-                            &terminal_states,
-                            &identifiers,
-                        );
-                        for action in actions {
-                            match action {
-                                ReconcileAction::TerminateAndClean {
-                                    issue_id,
-                                    identifier,
-                                } => {
-                                    if let Some(entry) = self.state.running.get(&issue_id) {
-                                        entry.cancel_token.cancel();
-                                    }
-                                    if let Some(entry) = self.state.running.remove(&issue_id) {
-                                        self.state.codex_totals.add_runtime(entry.started_at);
-                                        release_claim(&mut self.state, &issue_id);
-                                        if let Some(workspace_mgr) = &self.workspace_mgr {
-                                            workspace_mgr
-                                                .delete_lock_sidecar(&issue_id)
-                                                .await
-                                                .unwrap_or_else(|e| {
-                                                    tracing::warn!(
-                                                        issue_id = %issue_id,
-                                                        error = %e,
-                                                        "failed to delete worker lock sidecar during reconciliation"
-                                                    );
-                                                });
-                                            let state = terminal_state_by_id
-                                                .get(&issue_id)
-                                                .cloned()
-                                                .unwrap_or_else(|| "terminal".to_string());
-                                            workspace_mgr
-                                                .write_terminal_marker_at(
-                                                    &issue_id,
-                                                    &identifier,
-                                                    &state,
-                                                    chrono::Utc::now(),
-                                                )
-                                                .await
-                                                .unwrap_or_else(|e| {
-                                                    tracing::warn!(
-                                                        issue_id = %issue_id,
-                                                        error = %e,
-                                                        "failed to mark workspace for GC during reconciliation"
-                                                    );
-                                                });
-                                        }
-                                        tracing::info!(
-                                            issue_id = %issue_id,
-                                            "reconciler Part B: terminated worker and marked workspace for GC"
-                                        );
-                                    }
-                                }
-                                ReconcileAction::TerminateNoClean { issue_id, .. } => {
-                                    if let Some(entry) = self.state.running.get(&issue_id) {
-                                        entry.cancel_token.cancel();
-                                    }
-                                    if let Some(entry) = self.state.running.remove(&issue_id) {
-                                        self.state.codex_totals.add_runtime(entry.started_at);
-                                        release_claim(&mut self.state, &issue_id);
-                                        tracing::info!(
-                                            issue_id = %issue_id,
-                                            "reconciler Part B: terminated worker for non-active issue"
-                                        );
-                                    }
-                                }
-                                ReconcileAction::UpdateSnapshot { .. } => {}
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "reconciler Part B: failed to fetch issue states");
-                    }
-                }
-            }
+        // 4b. Paused for a lost login: only reconcile and probe (design §5.6).
+        if self.dispatch_paused.is_some() {
+            self.maybe_probe_login();
+            self.schedule_next();
+            return;
         }
 
         // 5. Dispatch preflight validation (SPEC 6.3)
@@ -389,6 +321,201 @@ impl Orchestrator {
         self.schedule_next();
     }
 
+    /// A worker ignored its cancellation past the hard deadline and was
+    /// aborted (`AcpClient`'s `Drop` ended its processes).
+    async fn on_force_killed(&mut self, entry: reconciler::ForceKilledEntry) {
+        let Some(flow) = self.flow.clone() else {
+            let attempt = entry.attempt + 1;
+            let delay =
+                compute_retry_delay(attempt, &RetryKind::Failure, self.max_retry_backoff_ms);
+            schedule_retry(
+                &mut self.state,
+                RetrySchedule::new(
+                    &entry.issue_id,
+                    &entry.identifier,
+                    attempt,
+                    RetryKind::Failure,
+                    delay,
+                    Some("stall hard deadline exceeded".to_string()),
+                ),
+                &self.event_tx,
+            );
+            return;
+        };
+        match entry.reason {
+            Some(crate::models::CancelReason::Stall) | None => {
+                let reason = "no activity (stall); worker aborted after the hard deadline";
+                let exhausted = match entry.stage.and_then(|s| s.group()) {
+                    Some(group) => {
+                        self.count_failure(&flow, &entry.issue_id, group, reason)
+                            .await
+                    }
+                    None => false,
+                };
+                if exhausted {
+                    release_claim(&mut self.state, &entry.issue_id);
+                } else {
+                    self.schedule_failure_retry(
+                        &entry.issue_id,
+                        &entry.identifier,
+                        Some(entry.attempt),
+                        reason,
+                    );
+                }
+            }
+            Some(_) => {
+                let (id, ident) = (entry.issue_id.clone(), entry.identifier.clone());
+                self.continue_or_release(&id, &ident, self.flow_settings_delay())
+                    .await;
+            }
+        }
+    }
+
+    fn flow_settings_delay(&self) -> u64 {
+        self.flow
+            .as_ref()
+            .map_or(1_000, |f| f.settings.continuation_delays_ms[0])
+    }
+
+    /// Part B: refresh running issues and stop the ones that changed.
+    async fn reconcile_running(&mut self) {
+        let Some(tracker) = self.tracker.clone() else {
+            return;
+        };
+        let running_ids: Vec<String> = self.state.running.keys().cloned().collect();
+        if running_ids.is_empty() {
+            return;
+        }
+        let fresh_issues = match tracker.fetch_issue_states_by_ids(&running_ids).await {
+            Ok(f) => f,
+            Err(e) => {
+                // GitLab trouble: skip this round, running work is untouched.
+                tracing::warn!(error = %e, "reconciler Part B: failed to fetch issue states");
+                return;
+            }
+        };
+        if self.flow.is_some() {
+            for fresh in fresh_issues {
+                let Some(entry) = self.state.running.get_mut(&fresh.id) else {
+                    continue;
+                };
+                let terminal =
+                    is_terminal_state(&fresh.state, &self.dispatch_config.terminal_states);
+                let fresh_stage = crate::stage::Stage::parse(&fresh.state);
+                let moved = match (entry.stage, fresh_stage) {
+                    (Some(from), Some(to)) => !from.harness_may_move_to(to),
+                    (_, None) => true,
+                    (None, Some(_)) => false,
+                };
+                if terminal || moved || flow::parked(&fresh.labels) {
+                    tracing::info!(
+                        issue_id = %fresh.id,
+                        state = %fresh.state,
+                        "issue changed while running; cancelling the run"
+                    );
+                    flow::cancel_entry(entry, crate::models::CancelReason::StateChanged);
+                }
+            }
+            return;
+        }
+        self.reconcile_running_legacy(&running_ids, fresh_issues)
+            .await;
+    }
+
+    async fn reconcile_running_legacy(
+        &mut self,
+        running_ids: &[String],
+        fresh_issues: Vec<TrackerIssue>,
+    ) {
+        let refreshed_states: Vec<(String, String)> = fresh_issues
+            .iter()
+            .map(|i| (i.id.clone(), i.state.clone()))
+            .collect();
+        let identifiers: Vec<(String, String)> = self
+            .state
+            .running
+            .iter()
+            .map(|(id, e)| (id.clone(), e.identifier.clone()))
+            .collect();
+        let active_states = self.dispatch_config.active_states.clone();
+        let terminal_states = self.dispatch_config.terminal_states.clone();
+
+        let terminal_state_by_id: std::collections::HashMap<String, String> =
+            refreshed_states.iter().cloned().collect();
+        let actions = determine_reconcile_actions(
+            running_ids,
+            &refreshed_states,
+            &active_states,
+            &terminal_states,
+            &identifiers,
+        );
+        for action in actions {
+            match action {
+                ReconcileAction::TerminateAndClean {
+                    issue_id,
+                    identifier,
+                } => {
+                    if let Some(entry) = self.state.running.get(&issue_id) {
+                        entry.cancel_token.cancel();
+                    }
+                    if let Some(entry) = self.state.running.remove(&issue_id) {
+                        self.state.codex_totals.add_runtime(entry.started_at);
+                        release_claim(&mut self.state, &issue_id);
+                        if let Some(workspace_mgr) = &self.workspace_mgr {
+                            workspace_mgr
+                                .delete_lock_sidecar(&issue_id)
+                                .await
+                                .unwrap_or_else(|e| {
+                                    tracing::warn!(
+                                        issue_id = %issue_id,
+                                        error = %e,
+                                        "failed to delete worker lock sidecar during reconciliation"
+                                    );
+                                });
+                            let state = terminal_state_by_id
+                                .get(&issue_id)
+                                .cloned()
+                                .unwrap_or_else(|| "terminal".to_string());
+                            workspace_mgr
+                                .write_terminal_marker_at(
+                                    &issue_id,
+                                    &identifier,
+                                    &state,
+                                    chrono::Utc::now(),
+                                )
+                                .await
+                                .unwrap_or_else(|e| {
+                                    tracing::warn!(
+                                        issue_id = %issue_id,
+                                        error = %e,
+                                        "failed to mark workspace for GC during reconciliation"
+                                    );
+                                });
+                        }
+                        tracing::info!(
+                            issue_id = %issue_id,
+                            "reconciler Part B: terminated worker and marked workspace for GC"
+                        );
+                    }
+                }
+                ReconcileAction::TerminateNoClean { issue_id, .. } => {
+                    if let Some(entry) = self.state.running.get(&issue_id) {
+                        entry.cancel_token.cancel();
+                    }
+                    if let Some(entry) = self.state.running.remove(&issue_id) {
+                        self.state.codex_totals.add_runtime(entry.started_at);
+                        release_claim(&mut self.state, &issue_id);
+                        tracing::info!(
+                            issue_id = %issue_id,
+                            "reconciler Part B: terminated worker for non-active issue"
+                        );
+                    }
+                }
+                ReconcileAction::UpdateSnapshot { .. } => {}
+            }
+        }
+    }
+
     /// Schedule the next tick timer.
     fn schedule_next(&mut self) {
         self.tick_timer = Some(schedule_next_tick(
@@ -422,6 +549,8 @@ impl Orchestrator {
                 seconds_running: self.state.codex_totals.seconds_running_ms as f64 / 1000.0,
             },
             rate_limits: self.state.codex_rate_limits.clone(),
+            dispatch_paused: self.dispatch_paused.clone(),
+            alerts: self.alert_rows(),
         }
     }
 
@@ -463,6 +592,29 @@ impl Orchestrator {
         }
 
         sort_for_dispatch(&mut issues);
+        if self.flow.is_some() {
+            // The merger needs no slot: handle Merging issues first.
+            let (merging, rest): (Vec<Issue>, Vec<Issue>) = issues.into_iter().partition(|i| {
+                crate::stage::Stage::parse(&i.state) == Some(crate::stage::Stage::Merging)
+            });
+            for issue in merging {
+                if self.state.running.contains_key(&issue.id)
+                    || self.state.claimed.contains(&issue.id)
+                {
+                    continue;
+                }
+                match self.admit(&issue).await {
+                    flow::Admission::Merge(fresh) => self.run_merger(*fresh).await,
+                    other => tracing::debug!(issue_id = %issue.id, ?other, "merger skipped"),
+                }
+            }
+            issues = rest;
+            // Earlier stages first (design §5.7); stable, so priority and
+            // age still order issues of the same stage.
+            issues.sort_by_key(|i| {
+                crate::stage::Stage::parse(&i.state).map_or(u8::MAX, |s| s.dispatch_rank())
+            });
+        }
 
         for issue in issues {
             if !self.state.has_global_slots() {
@@ -504,19 +656,33 @@ impl Orchestrator {
                 }
             }
 
+            // Requirement-flow admission (design §3.1, §3.4).
+            let (issue, run) = match self.admit(&issue).await {
+                flow::Admission::Run(issue, run) => (*issue, run),
+                flow::Admission::Merge(fresh) => {
+                    self.run_merger(*fresh).await;
+                    continue;
+                }
+                flow::Admission::Skip(why) | flow::Admission::Hold(why) => {
+                    tracing::debug!(issue_id = %issue.id, why, "not dispatching");
+                    continue;
+                }
+            };
+
             // Claim and spawn worker
             self.state.claimed.insert(issue.id.clone());
-            self.spawn_worker(issue);
+            self.spawn_worker_with_attempt(issue, None, run);
         }
     }
 
-    /// Spawn an AgentRunner task for a dispatched issue.
-    fn spawn_worker(&mut self, issue: Issue) {
-        self.spawn_worker_with_attempt(issue, None);
-    }
-
     /// Spawn an AgentRunner task for a dispatched issue with retry context.
-    fn spawn_worker_with_attempt(&mut self, issue: Issue, retry_attempt: Option<u32>) {
+    fn spawn_worker_with_attempt(
+        &mut self,
+        issue: Issue,
+        retry_attempt: Option<u32>,
+        run: Option<crate::stage::StageRun>,
+    ) {
+        let stage = run.map(|r| r.stage);
         let issue_id = issue.id.clone();
         let issue_id_for_spawn = issue_id.clone();
         let identifier = issue.identifier.clone();
@@ -548,43 +714,20 @@ impl Orchestrator {
             updated_at: issue.updated_at.map(|d| d.to_rfc3339()),
         };
 
-        let prompt_engine = self.prompt_engine.clone();
-        let workspace_mgr = self.workspace_mgr.clone();
-        let config_holder = self.config_holder.clone();
-        let tracker = self.tracker.clone();
-        let active_states = self.dispatch_config.active_states.clone();
-        let terminal_states = self.dispatch_config.terminal_states.clone();
+        let launcher: Arc<dyn RunLauncher> = match &self.launcher {
+            Some(l) => l.clone(),
+            None => Arc::new(AgentRunnerLauncher {
+                prompt_engine: self.prompt_engine.clone(),
+                workspace_mgr: self.workspace_mgr.clone(),
+                config_holder: self.config_holder.clone(),
+                tracker: self.tracker.clone(),
+                active_states: self.dispatch_config.active_states.clone(),
+                terminal_states: self.dispatch_config.terminal_states.clone(),
+            }),
+        };
 
         let worker_handle = tokio::spawn(async move {
-            let Some(workspace_mgr) = workspace_mgr else {
-                let _ = event_tx
-                    .send(OrchestratorEvent::WorkerExitAbnormal {
-                        issue_id: issue_id_for_spawn,
-                        error: "no workspace manager configured".to_string(),
-                    })
-                    .await;
-                return;
-            };
-            let Some(prompt_engine) = prompt_engine else {
-                let _ = event_tx
-                    .send(OrchestratorEvent::WorkerExitAbnormal {
-                        issue_id: issue_id_for_spawn,
-                        error: "no prompt engine configured".to_string(),
-                    })
-                    .await;
-                return;
-            };
-            let Some(config_holder) = config_holder else {
-                let _ = event_tx
-                    .send(OrchestratorEvent::WorkerExitAbnormal {
-                        issue_id: issue_id_for_spawn,
-                        error: "no config holder configured".to_string(),
-                    })
-                    .await;
-                return;
-            };
-
-            // Event forwarding channel: AgentRunner sends CodexEventUpdate,
+            // Event forwarding channel: the run sends CodexEventUpdate,
             // we forward them as OrchestratorEvent::CodexUpdate
             let (codex_tx, mut codex_rx) = mpsc::channel::<CodexEventUpdate>(64);
             let issue_id_for_fwd = issue_id_for_spawn.clone();
@@ -599,46 +742,21 @@ impl Orchestrator {
                         .await;
                 }
             });
-
-            let runner = AgentRunner::new(
-                workspace_mgr,
-                config_holder,
-                prompt_engine,
-                codex_tx,
-                cancel_child,
-            );
-
-            // Build state refresher from tracker
-            let state_refresher: Arc<dyn IssueStateRefresher> = match tracker {
-                Some(t) => Arc::new(TrackerStateRefresher {
-                    tracker: t,
-                    active_states,
-                    terminal_states,
-                }),
-                None => Arc::new(NoopStateRefresher),
-            };
-
-            let result = runner
-                .run_attempt(agent_issue, retry_attempt, state_refresher)
+            let report = launcher
+                .launch(LaunchRequest {
+                    issue: agent_issue,
+                    attempt: retry_attempt,
+                    run,
+                    cancel: cancel_child,
+                    events: codex_tx,
+                })
                 .await;
-
-            match result {
-                Ok(()) => {
-                    let _ = event_tx
-                        .send(OrchestratorEvent::WorkerExitNormal {
-                            issue_id: issue_id_for_spawn,
-                        })
-                        .await;
-                }
-                Err(e) => {
-                    let _ = event_tx
-                        .send(OrchestratorEvent::WorkerExitAbnormal {
-                            issue_id: issue_id_for_spawn,
-                            error: e.to_string(),
-                        })
-                        .await;
-                }
-            }
+            let _ = event_tx
+                .send(OrchestratorEvent::WorkerReport {
+                    issue_id: issue_id_for_spawn,
+                    report: Box::new(report),
+                })
+                .await;
         });
 
         // Register running entry
@@ -653,6 +771,8 @@ impl Orchestrator {
             started_at: Instant::now(),
             started_at_utc: chrono::Utc::now(),
             cancel_sent_at: None,
+            cancel_reason: None,
+            stage,
         };
         self.state.running.insert(issue_id.clone(), entry);
 
@@ -715,179 +835,10 @@ impl Orchestrator {
             started_at: Instant::now(),
             started_at_utc: chrono::Utc::now(),
             cancel_sent_at: None,
+            cancel_reason: None,
+            stage: None,
         };
         self.state.running.insert(issue.id.clone(), entry);
-    }
-
-    /// Handle normal worker exit (SPEC section 7.3).
-    /// Schedules a continuation retry (1s delay).
-    async fn on_worker_exit_normal(&mut self, issue_id: &str) {
-        if let Some(entry) = self.state.running.remove(issue_id) {
-            // Update runtime totals
-            self.state.codex_totals.add_runtime(entry.started_at);
-
-            // Record completion
-            self.state
-                .completed
-                .insert(issue_id.to_string(), Instant::now());
-
-            if let Some(workspace_mgr) = &self.workspace_mgr {
-                if let Err(e) = workspace_mgr.delete_lock_sidecar(issue_id).await {
-                    tracing::warn!(
-                        issue_id,
-                        error = %e,
-                        "failed to delete worker lock sidecar after normal exit"
-                    );
-                }
-            }
-
-            let tracker = match &self.tracker {
-                Some(tracker) => tracker.clone(),
-                None => {
-                    tracing::warn!(
-                        issue_id,
-                        identifier = %entry.identifier,
-                        "worker exited normally but no tracker is configured; not scheduling continuation"
-                    );
-                    release_claim(&mut self.state, issue_id);
-                    return;
-                }
-            };
-
-            let fresh_issues = match tracker
-                .fetch_issue_states_by_ids(&[issue_id.to_string()])
-                .await
-            {
-                Ok(issues) => issues,
-                Err(e) => {
-                    tracing::warn!(
-                        issue_id,
-                        identifier = %entry.identifier,
-                        error = %e,
-                        "worker exited normally but tracker revalidation failed; not scheduling continuation"
-                    );
-                    release_claim(&mut self.state, issue_id);
-                    return;
-                }
-            };
-
-            let Some(fresh_issue) = fresh_issues.into_iter().find(|i| i.id == issue_id) else {
-                tracing::info!(
-                    issue_id,
-                    identifier = %entry.identifier,
-                    "worker exited normally but issue is no longer visible; not scheduling continuation"
-                );
-                release_claim(&mut self.state, issue_id);
-                return;
-            };
-
-            if is_terminal_state(&fresh_issue.state, &self.dispatch_config.terminal_states) {
-                if let Some(workspace_mgr) = &self.workspace_mgr {
-                    if let Err(e) = workspace_mgr
-                        .write_terminal_marker_at(
-                            issue_id,
-                            &entry.identifier,
-                            &fresh_issue.state,
-                            chrono::Utc::now(),
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            issue_id,
-                            identifier = %entry.identifier,
-                            state = %fresh_issue.state,
-                            error = %e,
-                            "failed to mark workspace for GC after normal worker exit"
-                        );
-                    }
-                }
-                tracing::info!(
-                    issue_id,
-                    identifier = %entry.identifier,
-                    state = %fresh_issue.state,
-                    "worker exited normally and issue is terminal; marked workspace for GC"
-                );
-                release_claim(&mut self.state, issue_id);
-                return;
-            }
-
-            if !is_active_state(&fresh_issue.state, &self.dispatch_config.active_states) {
-                tracing::info!(
-                    issue_id,
-                    identifier = %entry.identifier,
-                    state = %fresh_issue.state,
-                    "worker exited normally and issue is no longer active; not scheduling continuation"
-                );
-                release_claim(&mut self.state, issue_id);
-                return;
-            }
-
-            tracing::info!(
-                issue_id,
-                identifier = %entry.identifier,
-                state = %fresh_issue.state,
-                "worker exited normally and issue is still active, scheduling continuation retry"
-            );
-
-            // Schedule continuation retry (fixed 1s delay)
-            let delay = compute_retry_delay(1, &RetryKind::Continuation, self.max_retry_backoff_ms);
-            schedule_retry(
-                &mut self.state,
-                RetrySchedule::new(
-                    issue_id,
-                    &entry.identifier,
-                    1,
-                    RetryKind::Continuation,
-                    delay,
-                    None,
-                ),
-                &self.event_tx,
-            );
-        }
-    }
-
-    /// Handle abnormal worker exit (SPEC section 7.3).
-    /// Schedules exponential backoff retry.
-    async fn on_worker_exit_abnormal(&mut self, issue_id: &str, error: &str) {
-        if let Some(entry) = self.state.running.remove(issue_id) {
-            // Update runtime totals
-            self.state.codex_totals.add_runtime(entry.started_at);
-
-            if let Some(workspace_mgr) = &self.workspace_mgr {
-                if let Err(e) = workspace_mgr.delete_lock_sidecar(issue_id).await {
-                    tracing::warn!(
-                        issue_id,
-                        error = %e,
-                        "failed to delete worker lock sidecar after abnormal exit"
-                    );
-                }
-            }
-
-            let attempt = entry.retry_attempt.unwrap_or(0) + 1;
-
-            tracing::warn!(
-                issue_id,
-                identifier = %entry.identifier,
-                error,
-                attempt,
-                "worker exited abnormally, scheduling failure retry"
-            );
-
-            let delay =
-                compute_retry_delay(attempt, &RetryKind::Failure, self.max_retry_backoff_ms);
-            schedule_retry(
-                &mut self.state,
-                RetrySchedule::new(
-                    issue_id,
-                    &entry.identifier,
-                    attempt,
-                    RetryKind::Failure,
-                    delay,
-                    Some(error.to_string()),
-                ),
-                &self.event_tx,
-            );
-        }
     }
 
     /// Handle Codex event update (SPEC section 7.3).
@@ -914,6 +865,16 @@ impl Orchestrator {
             }
 
             if let Some(event_type) = &update.event_type {
+                match event_type.as_str() {
+                    "terminal/create" => {
+                        entry.session.current_command = update.message.as_deref().map(|m| {
+                            let env: Vec<(String, String)> = std::env::vars().collect();
+                            crate::agent::run_record::Redactor::from_env(&env).redact(m)
+                        });
+                    }
+                    "terminal/exit" | "turn_completion" => entry.session.current_command = None,
+                    _ => {}
+                }
                 entry.session.last_codex_event = Some(event_type.clone());
             }
             if let Some(msg) = &update.message {
@@ -942,6 +903,9 @@ impl Orchestrator {
             }
             if let Some(rate_limits) = update.rate_limits {
                 self.state.codex_rate_limits = Some(rate_limits);
+            }
+            if let Some(credit) = update.credit_used {
+                entry.session.credit_used = credit;
             }
         }
     }
@@ -1054,7 +1018,7 @@ impl Orchestrator {
             return;
         }
 
-        // 5. Convert and spawn
+        // 5. Convert, admit and spawn
         let issue = Issue {
             id: fresh_issue.id,
             identifier: fresh_issue.identifier,
@@ -1078,7 +1042,35 @@ impl Orchestrator {
             updated_at: fresh_issue.updated_at,
         };
 
-        self.spawn_worker_with_attempt(issue, Some(entry.attempt));
+        match self.admit(&issue).await {
+            flow::Admission::Run(issue, run) => {
+                self.spawn_worker_with_attempt(*issue, Some(entry.attempt), run);
+            }
+            flow::Admission::Merge(fresh) => {
+                release_claim(&mut self.state, issue_id);
+                self.run_merger(*fresh).await;
+            }
+            flow::Admission::Skip(why) => {
+                tracing::info!(issue_id, why, "retry not dispatched; releasing claim");
+                release_claim(&mut self.state, issue_id);
+            }
+            flow::Admission::Hold(why) => {
+                tracing::info!(issue_id, why, "retry held; trying again later");
+                let delay = self.state.poll_interval_ms;
+                schedule_retry(
+                    &mut self.state,
+                    RetrySchedule::new(
+                        issue_id,
+                        &entry.identifier,
+                        entry.attempt,
+                        entry.retry_kind,
+                        delay,
+                        Some(why),
+                    ),
+                    &self.event_tx,
+                );
+            }
+        }
     }
 
     /// Reschedule a retry when no slots are available (called by integration layer).
@@ -1186,6 +1178,52 @@ impl Orchestrator {
     }
 }
 
+/// Default launcher: a full `AgentRunner` attempt.
+struct AgentRunnerLauncher {
+    prompt_engine: Option<Arc<PromptEngine>>,
+    workspace_mgr: Option<Arc<WorkspaceManager>>,
+    config_holder: Option<Arc<ConfigHolder>>,
+    tracker: Option<Arc<dyn Tracker>>,
+    active_states: Vec<String>,
+    terminal_states: Vec<String>,
+}
+
+#[async_trait::async_trait]
+impl RunLauncher for AgentRunnerLauncher {
+    async fn launch(&self, req: LaunchRequest) -> RunReport {
+        let missing =
+            |what: &str| RunReport::new(RunOutcome::Failed(format!("no {what} configured")));
+        let Some(workspace_mgr) = self.workspace_mgr.clone() else {
+            return missing("workspace manager");
+        };
+        let Some(prompt_engine) = self.prompt_engine.clone() else {
+            return missing("prompt engine");
+        };
+        let Some(config_holder) = self.config_holder.clone() else {
+            return missing("config holder");
+        };
+        let runner = AgentRunner::new(
+            workspace_mgr,
+            config_holder,
+            prompt_engine,
+            req.events,
+            req.cancel,
+        )
+        .with_stage_run(req.run);
+        let state_refresher: Arc<dyn IssueStateRefresher> = match &self.tracker {
+            Some(t) => Arc::new(TrackerStateRefresher {
+                tracker: t.clone(),
+                active_states: self.active_states.clone(),
+                terminal_states: self.terminal_states.clone(),
+            }),
+            None => Arc::new(NoopStateRefresher),
+        };
+        runner
+            .run_attempt_report(req.issue, req.attempt, state_refresher)
+            .await
+    }
+}
+
 fn running_row(issue_id: &str, entry: &RunningEntry) -> RunningRow {
     RunningRow {
         issue_id: issue_id.to_string(),
@@ -1202,6 +1240,8 @@ fn running_row(issue_id: &str, entry: &RunningEntry) -> RunningRow {
             output_tokens: entry.session.codex_output_tokens,
             total_tokens: entry.session.codex_total_tokens,
         },
+        credit_used: entry.session.credit_used,
+        current_command: entry.session.current_command.clone(),
     }
 }
 
@@ -1453,6 +1493,82 @@ mod tests {
 
         orch.dispatch_candidates(issues);
         assert!(!orch.state.claimed.contains("1"));
+    }
+
+    #[tokio::test]
+    async fn harness_credit_reaches_the_running_row() {
+        let cancel = CancellationToken::new();
+        let mut orch = Orchestrator::new(DispatchConfig::default(), 300_000, 300_000, cancel);
+        let issue = Issue {
+            id: "1".to_string(),
+            identifier: "TEST-1".to_string(),
+            title: "Test".to_string(),
+            description: None,
+            priority: Some(1),
+            state: "In Progress".to_string(),
+            branch_name: None,
+            url: None,
+            labels: vec![],
+            blocked_by: vec![],
+            created_at: None,
+            updated_at: None,
+        };
+        orch.state.running.insert(
+            "1".to_string(),
+            RunningEntry {
+                worker_handle: tokio::spawn(async {}),
+                cancel_token: CancellationToken::new(),
+                identifier: "TEST-1".to_string(),
+                issue,
+                session: LiveSession::new("pending".to_string(), "0".to_string()),
+                retry_attempt: None,
+                started_at: Instant::now(),
+                started_at_utc: chrono::Utc::now(),
+                cancel_sent_at: None,
+                cancel_reason: None,
+                stage: None,
+            },
+        );
+        for credit in [0.25, 0.75] {
+            orch.on_codex_update(
+                "1",
+                CodexEventUpdate {
+                    event_type: Some("turn_completion".to_string()),
+                    credit_used: Some(credit),
+                    ..CodexEventUpdate::default()
+                },
+            );
+        }
+        // Events without credit keep the last value.
+        orch.on_codex_update("1", CodexEventUpdate::default());
+        let row = running_row("1", &orch.state.running["1"]);
+        assert_eq!(row.credit_used, 0.75);
+
+        // The running terminal command is shown, redacted, until it exits.
+        orch.on_codex_update(
+            "1",
+            CodexEventUpdate {
+                event_type: Some("terminal/create".to_string()),
+                message: Some("curl -H token=glpat-abc123 http://x".to_string()),
+                ..CodexEventUpdate::default()
+            },
+        );
+        let row = running_row("1", &orch.state.running["1"]);
+        let cmd = row.current_command.unwrap();
+        assert!(
+            cmd.starts_with("curl") && !cmd.contains("glpat-abc123"),
+            "{cmd}"
+        );
+        orch.on_codex_update(
+            "1",
+            CodexEventUpdate {
+                event_type: Some("terminal/exit".to_string()),
+                ..CodexEventUpdate::default()
+            },
+        );
+        assert!(running_row("1", &orch.state.running["1"])
+            .current_command
+            .is_none());
     }
 
     struct NoopTracker;

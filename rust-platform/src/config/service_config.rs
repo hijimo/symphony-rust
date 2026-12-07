@@ -65,164 +65,67 @@ impl Default for HooksConfig {
     }
 }
 
-/// Codex app-server configuration (SPEC Section 5.3.6).
-#[derive(Debug, Clone)]
-pub struct CodexConfig {
-    pub command: String,
-    /// Approval policy: can be a simple string ("never") or a complex map.
-    pub approval_policy: Option<serde_json::Value>,
-    pub thread_sandbox: Option<String>,
-    /// Turn sandbox policy: can be a simple string or a complex map.
-    pub turn_sandbox_policy: Option<serde_json::Value>,
-    pub turn_timeout_ms: u64,
-    pub read_timeout_ms: u64,
-    pub stall_timeout_ms: i64,
-}
-
-impl Default for CodexConfig {
-    fn default() -> Self {
-        Self {
-            command: "codex app-server -c 'model_provider=\"kiro\"'".to_string(),
-            approval_policy: None,
-            thread_sandbox: None,
-            turn_sandbox_policy: None,
-            turn_timeout_ms: 3_600_000,
-            read_timeout_ms: 5_000,
-            stall_timeout_ms: 300_000,
-        }
-    }
-}
-
-/// Team route selected when a team run starts (teamwork scheme Section 7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TeamworkRoute {
-    #[default]
-    SweLight,
-    General,
-}
-
-/// twd single-agent kill budget: `TW_STALE_SECS` (1800s) + `TW_NUDGE_GRACE_SECS` (600s).
-///
-/// The team-level idle timeout must stay above this so the orchestrator gets a
-/// chance to replace a hung sub-agent before Symphony gives up (teamwork scheme
-/// Section 3.2).
-pub const TEAMWORK_TWD_KILL_BUDGET_MS: u64 = 2_400_000;
-
-/// Teamwork multi-agent configuration (teamwork scheme Sections 3.5, 6 and 7).
+/// kiro-cli harness configuration (`agent.*`, design §5.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TeamworkConfig {
-    /// When false the existing single-Codex flow is kept untouched.
-    pub enabled: bool,
-    pub default_route: TeamworkRoute,
-    /// Label that upgrades an issue from the default route to a full team.
-    pub full_team_label: String,
-    pub default_prompt_template: String,
-    /// Template name -> path resolved against the WORKFLOW.md directory.
-    pub prompt_templates: HashMap<String, PathBuf>,
-    pub max_concurrent_teams: usize,
-    pub max_team_attempts: u32,
-    pub poll_interval_ms: u64,
-    pub startup_timeout_ms: u64,
-    pub idle_timeout_ms: u64,
-    pub max_duration_ms: u64,
-    pub exit_grace_ms: u64,
-    pub twd_restart_limit: u32,
-    /// `tw spawn` command; `{workspace}` is substituted by the runner.
-    pub spawn_cmd: String,
+pub struct HarnessConfig {
+    /// Command started with `bash -lc` in the workspace (ACP over stdio).
+    pub command: String,
+    /// No activity for this long, with no terminal command running, is a stall.
+    /// `<= 0` disables stall detection.
+    pub stall_timeout_ms: i64,
+    /// Upper bound for one client-terminal command (design §5.4).
+    pub max_tool_runtime_ms: u64,
+    /// Deadline for `initialize` + `session/new`.
+    pub handshake_timeout_ms: u64,
+    /// Consecutive failures of one stage group before `symphony/failed`.
+    pub max_consecutive_failures: u32,
+    /// Consecutive runs without progress that count as one failure.
+    pub max_no_progress_runs: u32,
+    /// Checks the kiro-cli login while dispatch is paused (design §5.6).
+    pub login_check_command: String,
+    /// Project MCP servers, passed as `mcpServers` of `session/new`
+    /// (design §5.1, decision 36). Entries without a `name` are dropped.
+    pub mcp_servers: Vec<serde_json::Value>,
 }
 
-impl Default for TeamworkConfig {
+pub const DEFAULT_HARNESS_COMMAND: &str = "kiro-cli acp --agent-engine v3 --auth-method cli";
+pub const DEFAULT_LOGIN_CHECK_COMMAND: &str = "kiro-cli whoami";
+
+impl Default for HarnessConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            default_route: TeamworkRoute::SweLight,
-            full_team_label: "teamwork:full".to_string(),
-            default_prompt_template: "default".to_string(),
-            prompt_templates: HashMap::new(),
-            max_concurrent_teams: 3,
-            max_team_attempts: 2,
-            poll_interval_ms: 30_000,
-            startup_timeout_ms: 120_000,
-            idle_timeout_ms: 3_600_000,
-            max_duration_ms: 14_400_000,
-            exit_grace_ms: 300_000,
-            twd_restart_limit: 3,
-            spawn_cmd: "codex exec --sandbox workspace-write --add-dir {workspace} -".to_string(),
+            command: DEFAULT_HARNESS_COMMAND.to_string(),
+            stall_timeout_ms: 300_000,
+            max_tool_runtime_ms: 14_400_000,
+            handshake_timeout_ms: 120_000,
+            max_consecutive_failures: 3,
+            max_no_progress_runs: 3,
+            login_check_command: DEFAULT_LOGIN_CHECK_COMMAND.to_string(),
+            mcp_servers: Vec::new(),
         }
     }
 }
 
-impl TeamworkConfig {
-    /// Threshold constraints for the team-level timeout ladder (teamwork scheme
-    /// Sections 3.2 and 3.5). Only called when teamwork is enabled.
-    pub fn validate_thresholds(&self) -> Result<(), ServiceConfigError> {
-        fn positive(field: &str, value: u64) -> Result<(), ServiceConfigError> {
-            if value == 0 {
-                return Err(ServiceConfigError::InvalidValue {
-                    field: field.to_string(),
-                    detail: "must be > 0".to_string(),
-                });
-            }
-            Ok(())
+/// Approval gates (design §3.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateConfig {
+    /// Check approvals before every dispatch. `false` is for development
+    /// only: every gate counts as waived.
+    pub enforce: bool,
+    /// Labels that waive G1–G3 when a G3 approver adds them (`hotfix`).
+    pub fast_labels: Vec<String>,
+    /// Paths (besides the defaults) whose change needs Merge Review:
+    /// verification entry point, coverage configuration (design §6.2).
+    pub protected_paths: Vec<String>,
+}
+
+impl Default for GateConfig {
+    fn default() -> Self {
+        Self {
+            enforce: true,
+            fast_labels: Vec::new(),
+            protected_paths: Vec::new(),
         }
-
-        if self.max_concurrent_teams == 0 {
-            return Err(ServiceConfigError::InvalidValue {
-                field: "teamwork.max_concurrent_teams".to_string(),
-                detail: "must be > 0".to_string(),
-            });
-        }
-
-        if self.max_team_attempts == 0 {
-            return Err(ServiceConfigError::InvalidValue {
-                field: "teamwork.max_team_attempts".to_string(),
-                detail: "must be > 0".to_string(),
-            });
-        }
-
-        if self.twd_restart_limit == 0 {
-            return Err(ServiceConfigError::InvalidValue {
-                field: "teamwork.twd_restart_limit".to_string(),
-                detail: "must be > 0".to_string(),
-            });
-        }
-
-        positive("teamwork.poll_interval_ms", self.poll_interval_ms)?;
-        positive("teamwork.startup_timeout_ms", self.startup_timeout_ms)?;
-        positive("teamwork.max_duration_ms", self.max_duration_ms)?;
-        positive("teamwork.exit_grace_ms", self.exit_grace_ms)?;
-
-        if self.idle_timeout_ms <= TEAMWORK_TWD_KILL_BUDGET_MS {
-            return Err(ServiceConfigError::InvalidValue {
-                field: "teamwork.idle_timeout_ms".to_string(),
-                detail: format!(
-                    "must be > {TEAMWORK_TWD_KILL_BUDGET_MS} (twd stale + nudge grace) so the \
-                     orchestrator can replace a hung sub-agent first"
-                ),
-            });
-        }
-
-        if self.max_duration_ms < self.idle_timeout_ms {
-            return Err(ServiceConfigError::InvalidValue {
-                field: "teamwork.max_duration_ms".to_string(),
-                detail: "must be >= teamwork.idle_timeout_ms".to_string(),
-            });
-        }
-
-        if self.spawn_cmd.trim().is_empty() {
-            return Err(ServiceConfigError::ValidationFailed(
-                "teamwork.spawn_cmd is empty".to_string(),
-            ));
-        }
-
-        if self.default_prompt_template.trim().is_empty() {
-            return Err(ServiceConfigError::InvalidValue {
-                field: "teamwork.default_prompt_template".to_string(),
-                detail: "must be a non-empty template name".to_string(),
-            });
-        }
-
-        Ok(())
     }
 }
 
@@ -261,26 +164,22 @@ pub struct ServiceConfig {
     // -- validation --
     /// Deterministic validation gate (`validation.gate`, default off).
     pub validation_gate: bool,
-
-    // -- review --
-    /// AI review of PRs before human review (`review.*`, P2 design §4 B1).
-    pub review: ReviewConfig,
+    /// Standard verification entry of the project (`verify.command`),
+    /// written into the fallback rules when a repository has no AGENTS.md.
+    pub verify_command: Option<String>,
 
     // -- hooks --
     pub hooks: HooksConfig,
 
     // -- agent --
     pub max_concurrent_agents: usize,
-    pub max_turns: u32,
     pub max_retry_backoff_ms: u64,
     pub max_concurrent_agents_by_state: HashMap<String, usize>,
     pub blocker_check_states: Vec<String>,
 
-    // -- codex --
-    pub codex: CodexConfig,
-
-    // -- teamwork --
-    pub teamwork: TeamworkConfig,
+    // -- harness (kiro-cli) --
+    pub harness: HarnessConfig,
+    pub gate: GateConfig,
 
     // -- extensions --
     pub server_port: Option<u16>,
@@ -310,15 +209,14 @@ impl Default for ServiceConfig {
             workspace_repos: Vec::new(),
             workspace_single_repo: None,
             validation_gate: false,
-            review: ReviewConfig::default(),
+            verify_command: None,
             hooks: HooksConfig::default(),
             max_concurrent_agents: 10,
-            max_turns: 20,
             max_retry_backoff_ms: 300_000,
             max_concurrent_agents_by_state: HashMap::new(),
             blocker_check_states: vec!["todo".to_string()],
-            codex: CodexConfig::default(),
-            teamwork: TeamworkConfig::default(),
+            harness: HarnessConfig::default(),
+            gate: GateConfig::default(),
             server_port: None,
             ssh_hosts: Vec::new(),
             max_concurrent_agents_per_host: None,
@@ -386,8 +284,28 @@ impl ServiceConfig {
                 "Done".to_string(),
             ],
         );
-        let workflow_labels =
+        let mut workflow_labels =
             get_string_list_or_default(&tracker, "workflow_labels", default_workflow_labels());
+        // GitLab runs the requirement lifecycle with fixed stage labels
+        // (design §3.1); configured state lists cannot change them.
+        let active_states = if tracker_kind == TrackerKind::GitLab {
+            let stages = crate::stage::dispatch_labels();
+            if tracker.contains_key("active_states") && active_states != stages {
+                tracing::warn!(
+                    configured = ?active_states,
+                    used = ?stages,
+                    "tracker.active_states is ignored for GitLab; stage labels are fixed"
+                );
+            }
+            for label in crate::stage::waiting_labels() {
+                if !workflow_labels.iter().any(|l| l == &label) {
+                    workflow_labels.push(label);
+                }
+            }
+            stages
+        } else {
+            active_states
+        };
 
         // -- polling section --
         let polling = get_section(config, "polling");
@@ -448,25 +366,40 @@ impl ServiceConfig {
 
         let validation = get_section(config, "validation");
         let validation_gate = matches!(validation.get("gate"), Some(YamlValue::Bool(true)));
-        let review = parse_review_config(&get_section(config, "review"));
+        // Project's standard verification entry for the fallback rules (design §7.1).
+        let verify_command = match get_section(config, "verify").get("command") {
+            Some(YamlValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            _ => None,
+        };
 
         // -- agent section --
         let agent = get_section(config, "agent");
         let max_concurrent_agents =
             get_u64_or_default(&agent, "max_concurrent_agents", 10) as usize;
-        let max_turns = get_u64_or_default(&agent, "max_turns", 20) as u32;
         let max_retry_backoff_ms = get_u64_or_default(&agent, "max_retry_backoff_ms", 300_000);
         let max_concurrent_agents_by_state = parse_state_concurrency_map(&agent);
         let blocker_check_states =
             get_string_list_or_default(&agent, "blocker_check_states", vec!["todo".to_string()]);
 
-        // -- codex section --
-        let codex_section = get_section(config, "codex");
-        let codex = parse_codex_config(&codex_section);
+        let harness = parse_harness_config(&agent);
 
-        // -- teamwork section --
-        let teamwork_section = get_section(config, "teamwork");
-        let teamwork = parse_teamwork_config(&teamwork_section, workflow_dir)?;
+        // -- gate section (design §3.1, §3.4) --
+        let gate_section = get_section(config, "gate");
+        let gate = GateConfig {
+            enforce: match gate_section.get("enforce") {
+                Some(YamlValue::Bool(b)) => *b,
+                _ => true,
+            },
+            fast_labels: get_string_list_or_default(&gate_section, "fast_labels", Vec::new()),
+            protected_paths: get_string_list_or_default(
+                &gate_section,
+                "protected_paths",
+                Vec::new(),
+            ),
+        };
+        if !gate.enforce {
+            tracing::warn!("gate.enforce is false: approvals are NOT checked before dispatch");
+        }
 
         // -- server extension --
         let server = get_section(config, "server");
@@ -497,15 +430,14 @@ impl ServiceConfig {
             workspace_repos,
             workspace_single_repo,
             validation_gate,
-            review,
+            verify_command,
             hooks,
             max_concurrent_agents,
-            max_turns,
             max_retry_backoff_ms,
             max_concurrent_agents_by_state,
             blocker_check_states,
-            codex,
-            teamwork,
+            harness,
+            gate,
             server_port,
             ssh_hosts,
             max_concurrent_agents_per_host,
@@ -548,19 +480,35 @@ impl ServiceConfig {
             ));
         }
 
-        // codex.command must be non-empty
-        if self.codex.command.is_empty() {
+        if self.harness.command.trim().is_empty() {
             return Err(ServiceConfigError::ValidationFailed(
-                "codex.command is empty".to_string(),
+                "agent.command is empty".to_string(),
             ));
         }
-
-        // max_turns must be positive
-        if self.max_turns == 0 {
-            return Err(ServiceConfigError::InvalidValue {
-                field: "agent.max_turns".to_string(),
-                detail: "must be a positive integer (> 0)".to_string(),
-            });
+        for (field, value) in [
+            (
+                "agent.max_tool_runtime_ms",
+                self.harness.max_tool_runtime_ms,
+            ),
+            (
+                "agent.handshake_timeout_ms",
+                self.harness.handshake_timeout_ms,
+            ),
+            (
+                "agent.max_consecutive_failures",
+                self.harness.max_consecutive_failures as u64,
+            ),
+            (
+                "agent.max_no_progress_runs",
+                self.harness.max_no_progress_runs as u64,
+            ),
+        ] {
+            if value == 0 {
+                return Err(ServiceConfigError::InvalidValue {
+                    field: field.to_string(),
+                    detail: "must be > 0".to_string(),
+                });
+            }
         }
 
         // hooks.timeout_ms must be positive if specified
@@ -583,10 +531,6 @@ impl ServiceConfig {
                 field: "workspace.gc_cycle_timeout_ms".to_string(),
                 detail: "must be > 0".to_string(),
             });
-        }
-
-        if self.teamwork.enabled {
-            self.teamwork.validate_thresholds()?;
         }
 
         Ok(())
@@ -659,17 +603,6 @@ fn get_optional_u16(section: &HashMap<String, YamlValue>, key: &str) -> Option<u
         YamlValue::Number(n) => n.as_u64().and_then(|n| u16::try_from(n).ok()),
         _ => None,
     })
-}
-
-/// Get a bool value from a section, with a default fallback.
-fn get_bool_or_default(section: &HashMap<String, YamlValue>, key: &str, default: bool) -> bool {
-    section
-        .get(key)
-        .and_then(|v| match v {
-            YamlValue::Bool(b) => Some(*b),
-            _ => None,
-        })
-        .unwrap_or(default)
 }
 
 /// Get a list of strings from a section, with a default fallback.
@@ -848,157 +781,62 @@ fn parse_hooks(section: &HashMap<String, YamlValue>) -> HooksConfig {
     }
 }
 
-/// Parse codex configuration from the codex section.
-fn parse_codex_config(section: &HashMap<String, YamlValue>) -> CodexConfig {
-    CodexConfig {
-        command: get_string_or_default(
-            section,
-            "command",
-            "codex app-server -c 'model_provider=\"kiro\"'".to_string(),
+/// Parse the harness settings from the `agent` section.
+fn parse_harness_config(agent: &HashMap<String, YamlValue>) -> HarnessConfig {
+    let d = HarnessConfig::default();
+    HarnessConfig {
+        command: get_string_or_default(agent, "command", d.command),
+        stall_timeout_ms: get_i64_or_default(agent, "stall_timeout_ms", d.stall_timeout_ms),
+        max_tool_runtime_ms: get_u64_or_default(
+            agent,
+            "max_tool_runtime_ms",
+            d.max_tool_runtime_ms,
         ),
-        approval_policy: yaml_to_json_value(section.get("approval_policy")),
-        thread_sandbox: get_optional_string(section, "thread_sandbox"),
-        turn_sandbox_policy: yaml_to_json_value(section.get("turn_sandbox_policy")),
-        turn_timeout_ms: get_u64_or_default(section, "turn_timeout_ms", 3_600_000),
-        read_timeout_ms: get_u64_or_default(section, "read_timeout_ms", 5_000),
-        stall_timeout_ms: get_i64_or_default(section, "stall_timeout_ms", 300_000),
+        handshake_timeout_ms: get_u64_or_default(
+            agent,
+            "handshake_timeout_ms",
+            d.handshake_timeout_ms,
+        ),
+        max_consecutive_failures: get_u64_or_default(
+            agent,
+            "max_consecutive_failures",
+            d.max_consecutive_failures as u64,
+        ) as u32,
+        max_no_progress_runs: get_u64_or_default(
+            agent,
+            "max_no_progress_runs",
+            d.max_no_progress_runs as u64,
+        ) as u32,
+        login_check_command: get_string_or_default(
+            agent,
+            "login_check_command",
+            d.login_check_command,
+        ),
+        mcp_servers: parse_mcp_servers(agent),
     }
 }
 
-/// Parse teamwork configuration from the teamwork section.
-///
-/// `workflow_dir` resolves relative `prompt_templates` paths, which are
-/// declared relative to WORKFLOW.md.
-fn parse_teamwork_config(
-    section: &HashMap<String, YamlValue>,
-    workflow_dir: &Path,
-) -> Result<TeamworkConfig, ServiceConfigError> {
-    let defaults = TeamworkConfig::default();
-    let default_route = get_string_or_default(section, "default_route", "swe_light".to_string());
-
-    Ok(TeamworkConfig {
-        enabled: get_bool_or_default(section, "enabled", defaults.enabled),
-        default_route: parse_teamwork_route(&default_route)?,
-        full_team_label: get_string_or_default(
-            section,
-            "full_team_label",
-            defaults.full_team_label,
-        ),
-        default_prompt_template: get_string_or_default(
-            section,
-            "default_prompt_template",
-            defaults.default_prompt_template,
-        ),
-        prompt_templates: parse_prompt_templates(section, workflow_dir),
-        max_concurrent_teams: get_u64_or_default(
-            section,
-            "max_concurrent_teams",
-            defaults.max_concurrent_teams as u64,
-        ) as usize,
-        max_team_attempts: get_u64_or_default(
-            section,
-            "max_team_attempts",
-            u64::from(defaults.max_team_attempts),
-        ) as u32,
-        poll_interval_ms: get_u64_or_default(
-            section,
-            "poll_interval_ms",
-            defaults.poll_interval_ms,
-        ),
-        startup_timeout_ms: get_u64_or_default(
-            section,
-            "startup_timeout_ms",
-            defaults.startup_timeout_ms,
-        ),
-        idle_timeout_ms: get_u64_or_default(section, "idle_timeout_ms", defaults.idle_timeout_ms),
-        max_duration_ms: get_u64_or_default(section, "max_duration_ms", defaults.max_duration_ms),
-        exit_grace_ms: get_u64_or_default(section, "exit_grace_ms", defaults.exit_grace_ms),
-        twd_restart_limit: get_u64_or_default(
-            section,
-            "twd_restart_limit",
-            u64::from(defaults.twd_restart_limit),
-        ) as u32,
-        spawn_cmd: get_string_or_default(section, "spawn_cmd", defaults.spawn_cmd),
-    })
-}
-
-/// Parse the team route name (`swe_light` | `general`).
-fn parse_teamwork_route(value: &str) -> Result<TeamworkRoute, ServiceConfigError> {
-    match value.trim().to_lowercase().as_str() {
-        "swe_light" | "swe-light" => Ok(TeamworkRoute::SweLight),
-        "general" => Ok(TeamworkRoute::General),
-        other => Err(ServiceConfigError::InvalidValue {
-            field: "teamwork.default_route".to_string(),
-            detail: format!("unsupported route `{other}`, expected `swe_light` or `general`"),
-        }),
-    }
-}
-
-/// Parse the `prompt_templates` map, resolving paths against `workflow_dir`.
-///
-/// Only declared templates are selectable at runtime; invalid entries are
-/// ignored so a typo cannot point an issue at an arbitrary file.
-fn parse_prompt_templates(
-    section: &HashMap<String, YamlValue>,
-    workflow_dir: &Path,
-) -> HashMap<String, PathBuf> {
-    let mut templates = HashMap::new();
-
-    if let Some(YamlValue::Mapping(mapping)) = section.get("prompt_templates") {
-        for (name, value) in mapping {
-            if let (YamlValue::String(name), YamlValue::String(path)) = (name, value) {
-                if name.trim().is_empty() || path.trim().is_empty() {
-                    continue;
-                }
-                let expanded = expand_tilde(path);
-                let resolved = if expanded.is_relative() {
-                    workflow_dir.join(expanded)
-                } else {
-                    expanded
-                };
-                templates.insert(name.clone(), resolved);
+/// `agent.mcp_servers`: a list of ACP `McpServer` objects with a `name`.
+fn parse_mcp_servers(agent: &HashMap<String, YamlValue>) -> Vec<serde_json::Value> {
+    let Some(YamlValue::Sequence(items)) = agent.get("mcp_servers") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match serde_json::to_value(item) {
+            Ok(v)
+                if v.get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| !n.is_empty()) =>
+            {
+                Some(v)
             }
-        }
-    }
-
-    templates
-}
-
-/// Convert a YAML value to a serde_json::Value, supporting both strings and maps.
-fn yaml_to_json_value(value: Option<&YamlValue>) -> Option<serde_json::Value> {
-    match value {
-        None | Some(YamlValue::Null) => None,
-        Some(YamlValue::String(s)) => Some(serde_json::Value::String(s.clone())),
-        Some(YamlValue::Bool(b)) => Some(serde_json::Value::Bool(*b)),
-        Some(YamlValue::Number(n)) => {
-            if let Some(i) = n.as_i64() {
-                Some(serde_json::Value::Number(serde_json::Number::from(i)))
-            } else if let Some(f) = n.as_f64() {
-                serde_json::Number::from_f64(f).map(serde_json::Value::Number)
-            } else {
+            _ => {
+                tracing::warn!("agent.mcp_servers: entry without a name ignored");
                 None
             }
-        }
-        Some(YamlValue::Mapping(m)) => {
-            let mut map = serde_json::Map::new();
-            for (k, v) in m {
-                if let YamlValue::String(key) = k {
-                    if let Some(json_val) = yaml_to_json_value(Some(v)) {
-                        map.insert(key.clone(), json_val);
-                    }
-                }
-            }
-            Some(serde_json::Value::Object(map))
-        }
-        Some(YamlValue::Sequence(seq)) => {
-            let arr: Vec<serde_json::Value> = seq
-                .iter()
-                .filter_map(|v| yaml_to_json_value(Some(v)))
-                .collect();
-            Some(serde_json::Value::Array(arr))
-        }
-        _ => None,
-    }
+        })
+        .collect()
 }
 
 /// Parse per-state concurrency map from the agent section.
@@ -1011,7 +849,8 @@ fn parse_state_concurrency_map(agent: &HashMap<String, YamlValue>) -> HashMap<St
             if let (YamlValue::String(state), YamlValue::Number(n)) = (k, v) {
                 if let Some(limit) = n.as_u64() {
                     if limit > 0 {
-                        result.insert(state.to_lowercase(), limit as usize);
+                        // Same key as the scheduler's `normalize_state`.
+                        result.insert(crate::models::normalize_state(state), limit as usize);
                     }
                 }
             }
@@ -1048,54 +887,6 @@ pub fn resolve_path(path_str: &str) -> Result<PathBuf, ServiceConfigError> {
     }
 }
 
-/// When an AI review sends the issue back for fixes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ReviewBlockOn {
-    /// Never: findings are informational.
-    #[default]
-    None,
-    /// Important (P0/P1) findings move the issue back to In Progress.
-    Important,
-}
-
-/// `review:` section of WORKFLOW.md.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReviewConfig {
-    pub enabled: bool,
-    pub block_on: ReviewBlockOn,
-    /// Rounds after which blocking stops (issue stays in Human Review).
-    pub max_rounds: u32,
-    /// Timeout of one repository review.
-    pub timeout_ms: u64,
-}
-
-impl Default for ReviewConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            block_on: ReviewBlockOn::None,
-            max_rounds: 2,
-            timeout_ms: 900_000,
-        }
-    }
-}
-
-fn parse_review_config(section: &HashMap<String, YamlValue>) -> ReviewConfig {
-    let d = ReviewConfig::default();
-    let block_on = match section.get("block_on") {
-        Some(YamlValue::String(s)) if s.trim().eq_ignore_ascii_case("important") => {
-            ReviewBlockOn::Important
-        }
-        _ => ReviewBlockOn::None,
-    };
-    ReviewConfig {
-        enabled: get_bool_or_default(section, "enabled", d.enabled),
-        block_on,
-        max_rounds: get_u64_or_default(section, "max_rounds", d.max_rounds as u64) as u32,
-        timeout_ms: get_u64_or_default(section, "timeout_ms", d.timeout_ms),
-    }
-}
-
 /// Sanitize a workspace key from an issue identifier.
 ///
 /// Delegates to the canonical implementation in `crate::workspace::sanitize_workspace_key`.
@@ -1120,40 +911,6 @@ mod tests {
     use crate::config::workflow_loader::parse_workflow;
 
     #[test]
-    fn test_review_section_defaults_and_values() {
-        let base = "---\ntracker:\n  kind: linear\n  api_key: k\n  project_slug: s\n";
-        let parse = |extra: &str| {
-            let wf = parse_workflow(&format!("{base}{extra}---\nP\n")).unwrap();
-            ServiceConfig::from_workflow(&wf, Path::new("/tmp"))
-                .unwrap()
-                .review
-        };
-        assert_eq!(parse(""), ReviewConfig::default());
-        assert!(!ReviewConfig::default().enabled);
-        assert_eq!(ReviewConfig::default().block_on, ReviewBlockOn::None);
-        assert_eq!(ReviewConfig::default().max_rounds, 2);
-        assert_eq!(ReviewConfig::default().timeout_ms, 900_000);
-
-        let r = parse(
-            "review:\n  enabled: true\n  block_on: important\n  max_rounds: 3\n  timeout_ms: 60000\n",
-        );
-        assert_eq!(
-            r,
-            ReviewConfig {
-                enabled: true,
-                block_on: ReviewBlockOn::Important,
-                max_rounds: 3,
-                timeout_ms: 60_000,
-            }
-        );
-        // Unknown block_on values fall back to not blocking.
-        assert_eq!(
-            parse("review:\n  enabled: true\n  block_on: everything\n").block_on,
-            ReviewBlockOn::None
-        );
-    }
-
-    #[test]
     fn test_from_workflow_defaults() {
         let content = "---\ntracker:\n  kind: linear\n  api_key: test-key\n  project_slug: my-project\n---\nPrompt here.\n";
         let workflow = parse_workflow(content).unwrap();
@@ -1166,17 +923,108 @@ mod tests {
         assert_eq!(config.workflow_labels, vec!["Backlog", "Human Review"]);
         assert_eq!(config.poll_interval_ms, 30_000);
         assert_eq!(config.max_concurrent_agents, 10);
-        assert_eq!(config.max_turns, 20);
         assert_eq!(config.max_retry_backoff_ms, 300_000);
+        assert_eq!(config.harness, HarnessConfig::default());
         assert_eq!(
-            config.codex.command,
-            "codex app-server -c 'model_provider=\"kiro\"'"
+            config.harness.command,
+            "kiro-cli acp --agent-engine v3 --auth-method cli"
         );
-        assert_eq!(config.codex.turn_timeout_ms, 3_600_000);
-        assert_eq!(config.codex.read_timeout_ms, 5_000);
-        assert_eq!(config.codex.stall_timeout_ms, 300_000);
+        assert_eq!(config.harness.stall_timeout_ms, 300_000);
+        assert_eq!(config.harness.max_tool_runtime_ms, 14_400_000);
+        assert_eq!(config.harness.handshake_timeout_ms, 120_000);
+        assert_eq!(config.harness.max_consecutive_failures, 3);
+        assert_eq!(config.harness.max_no_progress_runs, 3);
         assert_eq!(config.hooks.timeout_ms, 60_000);
         assert!(config.hooks.after_create.is_none());
+    }
+
+    #[test]
+    fn test_project_mcp_servers_go_to_the_session() {
+        // Rendered by web-platform as a JSON flow sequence (design §5.1).
+        let content = "---\ntracker:\n  kind: gitlab\n  api_key: k\n  project_slug: a/b\nagent:\n  mcp_servers: [{\"name\": \"docs\", \"command\": \"docs-mcp\", \"args\": [\"--ro\"], \"env\": []}, {\"command\": \"nameless\"}, \"bad\"]\n---\np\n";
+        let workflow = parse_workflow(content).unwrap();
+        let config = ServiceConfig::from_workflow(&workflow, Path::new("/tmp")).unwrap();
+        assert_eq!(
+            config.harness.mcp_servers,
+            vec![
+                serde_json::json!({"name": "docs", "command": "docs-mcp", "args": ["--ro"], "env": []})
+            ]
+        );
+        let opts =
+            crate::agent::acp_client::AcpOptions::new(&config.harness, Path::new("/w"), vec![]);
+        assert_eq!(opts.mcp_servers, config.harness.mcp_servers);
+    }
+
+    #[test]
+    fn test_gate_section() {
+        let content = "---\ntracker:\n  kind: gitlab\n  api_key: k\n  project_slug: a/b\ngate:\n  enforce: false\n  fast_labels: [hotfix]\n  protected_paths: [scripts/verify.sh]\n---\np\n";
+        let workflow = parse_workflow(content).unwrap();
+        let config = ServiceConfig::from_workflow(&workflow, Path::new("/tmp")).unwrap();
+        assert!(!config.gate.enforce);
+        assert_eq!(config.gate.fast_labels, vec!["hotfix"]);
+        assert_eq!(config.gate.protected_paths, vec!["scripts/verify.sh"]);
+        assert_eq!(config.verify_command, None);
+    }
+
+    #[test]
+    fn test_verify_command_feeds_the_fallback_rules() {
+        let content = "---\ntracker:\n  kind: gitlab\n  api_key: k\n  project_slug: a/b\nverify:\n  command: \"make verify\"\n---\np\n";
+        let workflow = parse_workflow(content).unwrap();
+        let config = ServiceConfig::from_workflow(&workflow, Path::new("/tmp")).unwrap();
+        assert_eq!(config.verify_command.as_deref(), Some("make verify"));
+        let blank = content.replace("\"make verify\"", "\"  \"");
+        let config =
+            ServiceConfig::from_workflow(&parse_workflow(&blank).unwrap(), Path::new("/tmp"))
+                .unwrap();
+        assert_eq!(config.verify_command, None);
+    }
+
+    #[test]
+    fn test_gitlab_uses_fixed_stage_labels() {
+        let content = r#"---
+tracker:
+  kind: gitlab
+  api_key: k
+  project_slug: acme/app
+  active_states: [Todo, In Progress, Rework]
+  workflow_labels: [Human Review]
+agent:
+  max_concurrent_agents_by_state:
+    In Progress: 2
+    doc:spec: 1
+---
+p
+"#;
+        let workflow = parse_workflow(content).unwrap();
+        let config = ServiceConfig::from_workflow(&workflow, Path::new("/tmp")).unwrap();
+        assert_eq!(
+            config.active_states,
+            vec!["doc:spec", "doc:plan", "Todo", "In Progress", "Merging"]
+        );
+        for label in [
+            "Human Review",
+            "doc:intent",
+            "doc:intent-review",
+            "doc:spec-review",
+            "doc:plan-review",
+            "Merge Review",
+        ] {
+            assert!(config.workflow_labels.iter().any(|l| l == label), "{label}");
+        }
+        assert!(!config
+            .workflow_labels
+            .iter()
+            .any(|l| l.starts_with("symphony/")));
+        assert_eq!(config.gate, GateConfig::default());
+        // Keys match the scheduler's normalized state names.
+        assert_eq!(
+            config.max_concurrent_agents_by_state.get("in_progress"),
+            Some(&2)
+        );
+        assert_eq!(
+            config.max_concurrent_agents_by_state.get("doc:spec"),
+            Some(&1)
+        );
     }
 
     #[test]
@@ -1199,11 +1047,13 @@ polling:
   interval_ms: 10000
 agent:
   max_concurrent_agents: 5
-  max_turns: 10
+  command: my-kiro acp
+  stall_timeout_ms: 600000
+  max_tool_runtime_ms: 7200000
+  handshake_timeout_ms: 30000
+  max_consecutive_failures: 5
+  max_no_progress_runs: 4
   max_retry_backoff_ms: 60000
-codex:
-  command: my-codex-server
-  turn_timeout_ms: 1800000
 hooks:
   after_create: "git clone repo ."
   before_run: "git pull"
@@ -1220,10 +1070,20 @@ Custom prompt.
         assert_eq!(config.workflow_labels, vec!["Backlog", "Human Review"]);
         assert_eq!(config.poll_interval_ms, 10_000);
         assert_eq!(config.max_concurrent_agents, 5);
-        assert_eq!(config.max_turns, 10);
         assert_eq!(config.max_retry_backoff_ms, 60_000);
-        assert_eq!(config.codex.command, "my-codex-server");
-        assert_eq!(config.codex.turn_timeout_ms, 1_800_000);
+        assert_eq!(
+            config.harness,
+            HarnessConfig {
+                command: "my-kiro acp".to_string(),
+                stall_timeout_ms: 600_000,
+                max_tool_runtime_ms: 7_200_000,
+                handshake_timeout_ms: 30_000,
+                max_consecutive_failures: 5,
+                max_no_progress_runs: 4,
+                login_check_command: DEFAULT_LOGIN_CHECK_COMMAND.to_string(),
+                mcp_servers: Vec::new(),
+            }
+        );
         assert_eq!(
             config.hooks.after_create,
             Some("git clone repo .".to_string())
@@ -1336,122 +1196,29 @@ P
         let config = ServiceConfig::from_workflow(&workflow, Path::new("/tmp")).unwrap();
 
         assert_eq!(config.max_concurrent_agents_by_state.get("todo"), Some(&3));
+        // Same key as the scheduler's normalize_state ("In Progress" -> "in_progress").
         assert_eq!(
-            config.max_concurrent_agents_by_state.get("in progress"),
+            config.max_concurrent_agents_by_state.get("in_progress"),
             Some(&5)
         );
     }
 
     #[test]
-    fn test_teamwork_defaults() {
-        let content = "---\ntracker:\n  kind: linear\n  api_key: k\n  project_slug: s\n---\nP\n";
-        let workflow = parse_workflow(content).unwrap();
-        let config = ServiceConfig::from_workflow(&workflow, Path::new("/tmp")).unwrap();
-
-        assert!(!config.teamwork.enabled);
-        assert_eq!(config.teamwork.default_route, TeamworkRoute::SweLight);
-        assert_eq!(config.teamwork.full_team_label, "teamwork:full");
-        assert_eq!(config.teamwork.default_prompt_template, "default");
-        assert!(config.teamwork.prompt_templates.is_empty());
-        assert_eq!(config.teamwork.max_concurrent_teams, 3);
-        assert_eq!(config.teamwork.max_team_attempts, 2);
-        assert_eq!(config.teamwork.poll_interval_ms, 30_000);
-        assert_eq!(config.teamwork.startup_timeout_ms, 120_000);
-        assert_eq!(config.teamwork.idle_timeout_ms, 3_600_000);
-        assert_eq!(config.teamwork.max_duration_ms, 14_400_000);
-        assert_eq!(config.teamwork.exit_grace_ms, 300_000);
-        assert_eq!(config.teamwork.twd_restart_limit, 3);
-        assert_eq!(
-            config.teamwork.spawn_cmd,
-            "codex exec --sandbox workspace-write --add-dir {workspace} -"
-        );
-        assert!(config.validate_for_dispatch().is_ok());
-    }
-
-    #[test]
-    fn test_teamwork_section_overrides_and_template_paths() {
-        let content = r#"---
-tracker:
-  kind: linear
-  api_key: k
-  project_slug: s
-teamwork:
-  enabled: true
-  default_route: general
-  full_team_label: "team:full"
-  default_prompt_template: sentry_fix
-  prompt_templates:
-    sentry_fix: prompts/sentry_fix.md
-  max_concurrent_teams: 5
-  max_team_attempts: 4
-  poll_interval_ms: 15000
-  startup_timeout_ms: 60000
-  idle_timeout_ms: 7200000
-  max_duration_ms: 21600000
-  exit_grace_ms: 120000
-  twd_restart_limit: 5
-  spawn_cmd: "tw spawn --route general"
----
-P
-"#;
-        let workflow = parse_workflow(content).unwrap();
-        let config = ServiceConfig::from_workflow(&workflow, Path::new("/project/dir")).unwrap();
-
-        assert!(config.teamwork.enabled);
-        assert_eq!(config.teamwork.default_route, TeamworkRoute::General);
-        assert_eq!(config.teamwork.full_team_label, "team:full");
-        assert_eq!(config.teamwork.default_prompt_template, "sentry_fix");
-        assert_eq!(
-            config.teamwork.prompt_templates.get("sentry_fix"),
-            Some(&PathBuf::from("/project/dir/prompts/sentry_fix.md"))
-        );
-        assert_eq!(config.teamwork.max_concurrent_teams, 5);
-        assert_eq!(config.teamwork.max_team_attempts, 4);
-        assert_eq!(config.teamwork.poll_interval_ms, 15_000);
-        assert_eq!(config.teamwork.startup_timeout_ms, 60_000);
-        assert_eq!(config.teamwork.idle_timeout_ms, 7_200_000);
-        assert_eq!(config.teamwork.max_duration_ms, 21_600_000);
-        assert_eq!(config.teamwork.exit_grace_ms, 120_000);
-        assert_eq!(config.teamwork.twd_restart_limit, 5);
-        assert_eq!(config.teamwork.spawn_cmd, "tw spawn --route general");
-        assert!(config.validate_for_dispatch().is_ok());
-    }
-
-    #[test]
-    fn test_teamwork_unsupported_route() {
-        let content =
-            "---\ntracker:\n  kind: linear\n  api_key: k\n  project_slug: s\nteamwork:\n  default_route: swarm\n---\nP\n";
-        let workflow = parse_workflow(content).unwrap();
-        let result = ServiceConfig::from_workflow(&workflow, Path::new("/tmp"));
-
+    fn test_validate_rejects_zero_harness_limits() {
+        let base = ServiceConfig {
+            tracker_api_key: "k".to_string(),
+            tracker_project_slug: "s".to_string(),
+            ..ServiceConfig::default()
+        };
+        assert!(base.validate_for_dispatch().is_ok());
+        let mut c = base.clone();
+        c.harness.command = "  ".to_string();
+        assert!(c.validate_for_dispatch().is_err());
+        let mut c = base.clone();
+        c.harness.max_tool_runtime_ms = 0;
         assert!(matches!(
-            result,
-            Err(ServiceConfigError::InvalidValue { .. })
+            c.validate_for_dispatch(),
+            Err(ServiceConfigError::InvalidValue { field, .. }) if field == "agent.max_tool_runtime_ms"
         ));
-    }
-
-    #[test]
-    fn test_teamwork_idle_timeout_must_exceed_twd_kill_budget() {
-        let content =
-            "---\ntracker:\n  kind: linear\n  api_key: k\n  project_slug: s\nteamwork:\n  enabled: true\n  idle_timeout_ms: 60000\n---\nP\n";
-        let workflow = parse_workflow(content).unwrap();
-        let config = ServiceConfig::from_workflow(&workflow, Path::new("/tmp")).unwrap();
-
-        let result = config.validate_for_dispatch();
-        assert!(matches!(
-            result,
-            Err(ServiceConfigError::InvalidValue { ref field, .. })
-                if field == "teamwork.idle_timeout_ms"
-        ));
-    }
-
-    #[test]
-    fn test_teamwork_disabled_skips_threshold_validation() {
-        let content =
-            "---\ntracker:\n  kind: linear\n  api_key: k\n  project_slug: s\nteamwork:\n  enabled: false\n  idle_timeout_ms: 1\n  max_concurrent_teams: 0\n---\nP\n";
-        let workflow = parse_workflow(content).unwrap();
-        let config = ServiceConfig::from_workflow(&workflow, Path::new("/tmp")).unwrap();
-
-        assert!(config.validate_for_dispatch().is_ok());
     }
 }

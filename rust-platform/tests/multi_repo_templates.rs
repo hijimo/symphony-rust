@@ -1,16 +1,15 @@
 //! The web-platform workflow templates must (a) render byte-identically to
 //! the pre-multi-repo prompt in single-repo mode and (b) render the
 //! multi-repo instructions when repos are configured (design §6).
+//!
+//! GitHub and Gitea keep the old prompt. The GitLab template carries the
+//! staged requirement-flow prompts; see `tests/gitlab_workflow_template.rs`.
 
 use symphony_platform::prompt::{
     BlockerContext, IssueContext, PromptEngine, RepoContext, RunGlobals,
 };
 
 const TEMPLATES: &[(&str, &str)] = &[
-    (
-        "gitlab",
-        include_str!("../../web-platform/src/templates/workflow_gitlab.md"),
-    ),
     (
         "github",
         include_str!("../../web-platform/src/templates/workflow_github.md"),
@@ -32,10 +31,6 @@ fn body(tpl: &str) -> &str {
 /// Single-repo snapshot: the current templates with every `{% if is_multi_repo %}`
 /// block reduced to its `else` branch (regenerate when the templates change).
 const ORIGINALS: &[(&str, &str)] = &[
-    (
-        "gitlab",
-        include_str!("fixtures/templates_pre_multi_repo/workflow_gitlab.md"),
-    ),
     (
         "github",
         include_str!("fixtures/templates_pre_multi_repo/workflow_github.md"),
@@ -136,12 +131,6 @@ fn multi_repo_prompt_renders_repo_list_and_rules() {
             "{name}: land step still active"
         );
         assert!(out.contains("Do not create branches yourself"), "{name}");
-        if *name == "gitlab" {
-            assert!(
-                out.contains("projects/zimei10525%2Fjst-ai-studio/"),
-                "{name}: url_encode"
-            );
-        }
     }
 }
 

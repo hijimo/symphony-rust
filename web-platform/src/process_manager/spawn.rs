@@ -98,27 +98,21 @@ async fn apply_env_whitelist(cmd: &mut Command, repo: &SqliteRepository) {
 
 /// Give the child a loopback port for `GET /api/v1/state` (P2 design §3 F1).
 /// Allocation failure only disables runtime state for this process.
-/// Organization rules (P3 O2): the project's CODEX_HOME, which rust-platform
-/// passes on to codex. Unchanged when the organization repository is off.
-async fn apply_org_codex_home(
+/// Organization rules (design §7.1, §9.2): rust-platform reads the project's
+/// exported org-config version and writes the rules into every workspace.
+/// Unchanged when the organization repository is off: rust-platform then
+/// uses the defaults shipped with it.
+async fn apply_org_config(
     cmd: &mut Command,
     repo: &SqliteRepository,
     project_id: i64,
     workspace_root: &str,
 ) -> Result<(), WebPlatformError> {
     use crate::sdlc::org_config;
-    if let Some(home) = org_config::project_codex_home(
-        &org_config::root_dir(workspace_root),
-        repo,
-        project_id,
-        &org_config::default_base_home(),
-    )
-    .await?
-    {
-        if let Some(sha) = home.file_name() {
-            cmd.env("SYMPHONY_ORG_CONFIG_SHA", sha);
-        }
-        cmd.env("CODEX_HOME", home);
+    let root = org_config::root_dir(workspace_root);
+    if let Some(sha) = org_config::project_version(&root, repo, project_id).await? {
+        cmd.env("SYMPHONY_ORG_CONFIG_DIR", root.join(&sha));
+        cmd.env("SYMPHONY_ORG_CONFIG_SHA", sha);
     }
     Ok(())
 }
@@ -222,7 +216,16 @@ pub async fn spawn_symphony(
                 block_important: project.ai_review_block,
             },
         };
-        templates::render_template(&ctx)
+        let rendered = templates::render_template(&ctx);
+        if platform == Platform::GitLab {
+            let settings = crate::sdlc::requirement::settings::RenderSettings::for_project(
+                &repo.pool(),
+                project,
+            )?;
+            templates::apply_requirement_settings(&rendered, &settings)
+        } else {
+            rendered
+        }
     };
 
     let workflow_path = workspace_dir.join("WORKFLOW.md");
@@ -237,7 +240,7 @@ pub async fn spawn_symphony(
     apply_env_whitelist(&mut cmd, repo).await;
     cmd.env("RUST_LOG", "info");
     cmd.env("SYMPHONY_SERVICE_INSTANCE_ID", service_instance_id);
-    apply_org_codex_home(&mut cmd, repo, project.id, workspace_root).await?;
+    apply_org_config(&mut cmd, repo, project.id, workspace_root).await?;
 
     proxy_config.apply_to_command(&mut cmd);
     let proxy_config_version = proxy_config.version.clone();
@@ -247,6 +250,27 @@ pub async fn spawn_symphony(
             cmd.env("GITLAB_TOKEN", &token);
             if let Some(ref host) = project.platform_host {
                 cmd.env("GITLAB_HOST", host);
+            }
+            // Approval records (design §3.4, appendix D.2).
+            cmd.env(
+                "SYMPHONY_WEB_URL",
+                crate::sdlc::requirement::internal::web_url(),
+            );
+            cmd.env(
+                "SYMPHONY_INTERNAL_TOKEN",
+                crate::sdlc::requirement::internal::token(encryption_key, project.id),
+            );
+            // Developer-role harness token (design §6.1); rust-platform
+            // gives it to the harness as GITLAB_TOKEN.
+            if let Some((harness_token, harness_user)) =
+                crate::sdlc::requirement::settings::harness_token(
+                    &repo.pool(),
+                    encryption_key,
+                    project.id,
+                )?
+            {
+                cmd.env("SYMPHONY_HARNESS_TOKEN", harness_token);
+                cmd.env("SYMPHONY_HARNESS_USER", harness_user);
             }
         }
         Platform::GitHub => {
@@ -399,7 +423,7 @@ pub async fn spawn_test_symphony(
     apply_env_whitelist(&mut cmd, repo).await;
     cmd.env("RUST_LOG", "info");
     cmd.env("SYMPHONY_SERVICE_INSTANCE_ID", service_instance_id);
-    apply_org_codex_home(&mut cmd, repo, project.id, workspace_root).await?;
+    apply_org_config(&mut cmd, repo, project.id, workspace_root).await?;
 
     proxy_config.apply_to_command(&mut cmd);
     let proxy_config_version = proxy_config.version.clone();

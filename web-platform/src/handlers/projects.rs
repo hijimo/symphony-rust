@@ -245,11 +245,49 @@ pub async fn create_project(
         .add_member(project_id, user_id, "owner", None)
         .await;
 
+    // Project onboarding issue (design §8.3), in the background.
+    crate::sdlc::symphony_issues::spawn_onboarding(state.clone(), project.clone());
+
     // Fetch updated project with member count
     let member_count = state.repo.count_members(project_id).await.unwrap_or(1);
     let resp = ProjectResponse::from_project(project, member_count, Some("owner".to_string()));
 
     Ok(Json(ResponseData::success(resp)))
+}
+
+/// POST /api/projects/:id/onboarding-issue - Open the project onboarding
+/// issue (design §8.3), e.g. for projects created before it existed.
+pub async fn open_onboarding_issue(
+    State(state): State<AppState>,
+    claims: axum::Extension<Claims>,
+    Path(id): Path<i64>,
+) -> Result<Json<ResponseData<serde_json::Value>>, WebPlatformError> {
+    require_project_owner(&claims, id, &state.repo).await?;
+    let project = state
+        .repo
+        .get_project(id)
+        .await?
+        .ok_or_else(|| WebPlatformError::NotFound("Project not found".to_string()))?;
+    if project.platform != "gitlab" {
+        return Err(WebPlatformError::BadRequest(
+            "项目接入 issue 只用于 GitLab 项目".to_string(),
+        ));
+    }
+    use crate::sdlc::symphony_issues;
+    if let Some(iid) = symphony_issues::recorded(
+        &state.repo.pool(),
+        id,
+        symphony_issues::Kind::Onboarding,
+        "initial",
+    )? {
+        return Err(WebPlatformError::Conflict(format!(
+            "项目接入 issue 已经存在：#{iid}"
+        )));
+    }
+    let iid = symphony_issues::open_onboarding_issue(&state, &project).await?;
+    Ok(Json(ResponseData::success(
+        serde_json::json!({ "issueIid": iid }),
+    )))
 }
 
 /// GET /api/projects/:id - Get project details.

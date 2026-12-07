@@ -232,6 +232,12 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"error": str(e)}, 404)
         if path == "/api/v4/user":
             return self.send_json(user_json())
+        if path == "/api/graphql" and method == "POST":
+            # Child Tasks of a requirement (work item hierarchy); none here.
+            # Read the body so a kept-alive connection stays in sync.
+            self.body()
+            return self.send_json({"data": {"project": {"workItems": {"nodes": [
+                {"widgets": [{"children": {"nodes": []}}]}]}}}})
         if not path.startswith("/api/v4/projects/"):
             return self.not_found()
         rest = path[len("/api/v4/projects/"):]
@@ -300,6 +306,14 @@ class H(BaseHTTPRequestHandler):
                 if tail[2:] == ["notes"] and method == "POST":
                     i["notes"].append(b.get("body", ""))
                     return self.send_json({"id": len(i["notes"]), "body": b.get("body", "")}, 201)
+                if tail[2:] == ["notes"] and method == "GET":
+                    # Requirement detail (harness refactor P4) reads the notes.
+                    lst = [
+                        {"id": n + 1, "body": body, "system": False, "author": {"username": "alice"},
+                         "created_at": f"2026-10-27T00:{n // 60:02d}:{n % 60:02d}Z"}
+                        for n, body in enumerate(i["notes"])
+                    ]
+                    return self.send_json(lst, headers={"X-Total": str(len(lst))})
                 if tail[2:] == ["related_merge_requests"]:
                     return self.send_json([])
                 return self.not_found()

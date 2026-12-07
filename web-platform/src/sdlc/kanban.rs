@@ -49,9 +49,9 @@ const MAP: &[(&str, StageColumn, &str)] = &[
     ("Backlog", StageColumn::Plan, "待启动"),
     ("doc:intent", StageColumn::Plan, "起草 intent"),
     ("doc:intent-review", StageColumn::Plan, "待审 intent"),
-    ("doc:spec", StageColumn::Design, "AI 起草 spec"),
+    ("doc:spec", StageColumn::Design, "AI 写 spec"),
     ("doc:spec-review", StageColumn::Design, "待审 spec"),
-    ("doc:plan", StageColumn::Build, "AI 起草 plan"),
+    ("doc:plan", StageColumn::Build, "AI 拆 Task"),
     ("doc:plan-review", StageColumn::Build, "待审 plan"),
     ("Todo", StageColumn::Build, "排队"),
     ("symphony-claimed", StageColumn::Build, "实现中"),
@@ -60,6 +60,17 @@ const MAP: &[(&str, StageColumn, &str)] = &[
     ("Testing", StageColumn::Build, "测试中"),
     ("Human Review", StageColumn::Deploy, "待审 MR"),
     ("Merging", StageColumn::Deploy, "合并中"),
+    ("Merge Review", StageColumn::Deploy, "待确认合并"),
+];
+
+/// Labels the runner adds when an agent hands off on a blocker
+/// (rust-platform `agent::validation`); they override the sub-state.
+const BLOCKED: &[(&str, &str)] = &[
+    ("blocked-access", "阻塞：缺工具或权限"),
+    ("validation-blocked", "阻塞：验证未通过"),
+    // Requirement flow (harness refactor §3.1).
+    ("symphony/failed", "失败：等待处理"),
+    ("symphony/blocked", "阻塞：等待回答"),
 ];
 
 /// Labels that mark a status (used to detect label anomalies).
@@ -96,6 +107,15 @@ pub fn place_open(labels: &[String]) -> Placement {
         .filter(|(l, _, _)| labels.iter().any(|x| x == l))
         .collect();
     let anomaly = hits.iter().filter(|(l, _, _)| *l != "Backlog").count() > 1;
+    let mut p = place_by_status(&hits, anomaly);
+    if let Some((_, sub)) = BLOCKED.iter().find(|(l, _)| labels.iter().any(|x| x == l)) {
+        p.sub_state = sub.to_string();
+        p.waiting_human = true;
+    }
+    p
+}
+
+fn place_by_status(hits: &[&(&str, StageColumn, &str)], anomaly: bool) -> Placement {
     match hits.iter().max_by_key(|(_, c, _)| *c) {
         // Within the winning column take the last (most advanced) mapping.
         Some((_, col, _)) => {
@@ -104,7 +124,8 @@ pub fn place_open(labels: &[String]) -> Placement {
                 column: *col,
                 sub_state: sub.to_string(),
                 anomaly,
-                waiting_human: label.ends_with("-review") || *label == "Human Review",
+                waiting_human: label.ends_with("-review")
+                    || matches!(*label, "Human Review" | "Merge Review" | "doc:intent"),
                 anomaly_reason: anomaly.then(|| "Issue 同时带有多个状态 label".to_string()),
             }
         }
@@ -127,6 +148,15 @@ pub fn place_closed() -> Placement {
         waiting_human: false,
         anomaly_reason: None,
     }
+}
+
+/// Closed issues by their labels: cancelled requirements are "已取消".
+pub fn place_closed_with(labels: &[String]) -> Placement {
+    let mut p = place_closed();
+    if labels.iter().any(|l| l == "symphony/cancelled") {
+        p.sub_state = "已取消".to_string();
+    }
+    p
 }
 
 /// Labels of the implementation phase (a person moving a document-phase
@@ -229,6 +259,18 @@ mod tests {
     }
 
     #[test]
+    fn blocked_hand_off_is_shown_as_blocked() {
+        let p = place_open(&l(&["Human Review", "blocked-access", "track:full"]));
+        assert_eq!(p.column, StageColumn::Deploy);
+        assert_eq!(p.sub_state, "阻塞：缺工具或权限");
+        assert!(p.waiting_human);
+        let p = place_open(&l(&["Human Review", "validation-blocked"]));
+        assert_eq!(p.sub_state, "阻塞：验证未通过");
+        assert!(p.waiting_human);
+        assert_eq!(place_open(&l(&["Human Review"])).sub_state, "待审 MR");
+    }
+
+    #[test]
     fn later_stage_wins_and_flags_anomaly() {
         let p = place_open(&l(&["doc:spec", "In Progress"]));
         assert_eq!(p.column, StageColumn::Build);
@@ -236,6 +278,32 @@ mod tests {
         let p = place_open(&l(&["Backlog", "Todo"]));
         assert!(!p.anomaly);
         assert_eq!(p.column, StageColumn::Build);
+    }
+
+    #[test]
+    fn requirement_flow_labels() {
+        // Harness refactor §3.1: Merge Review, blocked, failed, cancelled.
+        let p = place_open(&l(&["Merge Review", "track:full"]));
+        assert_eq!(p.column, StageColumn::Deploy);
+        assert_eq!(p.sub_state, "待确认合并");
+        assert!(p.waiting_human);
+        assert!(!place_open(&l(&["Merging"])).waiting_human);
+        assert!(place_open(&l(&["doc:intent"])).waiting_human);
+        assert_eq!(place_open(&l(&["doc:spec"])).sub_state, "AI 写 spec");
+        assert_eq!(place_open(&l(&["doc:plan"])).sub_state, "AI 拆 Task");
+        let p = place_open(&l(&["In Progress", "symphony/blocked"]));
+        assert_eq!(p.column, StageColumn::Build);
+        assert_eq!(p.sub_state, "阻塞：等待回答");
+        assert!(p.waiting_human);
+        let p = place_open(&l(&["doc:plan", "symphony/failed"]));
+        assert_eq!(p.sub_state, "失败：等待处理");
+        assert!(p.waiting_human);
+        assert_eq!(
+            place_closed_with(&l(&["symphony/cancelled"])).sub_state,
+            "已取消"
+        );
+        assert_eq!(place_closed_with(&l(&[])).sub_state, "已上线");
+        assert!(query_labels().contains(&"Merge Review"));
     }
 
     #[test]

@@ -22,7 +22,13 @@ use crate::services::git_platform::{
 };
 use crate::AppState;
 
-const IN_PROGRESS_ISSUE_LABELS: &[&str] = &["symphony-claimed", "In Progress", "Merging", "Rework"];
+const IN_PROGRESS_ISSUE_LABELS: &[&str] = &[
+    "symphony-claimed",
+    "In Progress",
+    "Human Review",
+    "Merging",
+    "Rework",
+];
 
 fn in_progress_issue_labels() -> &'static [&'static str] {
     IN_PROGRESS_ISSUE_LABELS
@@ -750,6 +756,14 @@ mod tests {
         assert!(labels.contains(&"In Progress"));
         assert!(labels.contains(&"Merging"));
         assert!(labels.contains(&"Rework"));
+        assert!(labels.contains(&"Human Review"));
+    }
+
+    #[test]
+    fn human_review_issue_is_not_in_todo() {
+        let issue = platform_issue_with_labels(vec!["Human Review", "plan-deviation"]);
+        assert!(issue_has_in_progress_label(&issue));
+        assert!(in_progress_issue_label_strings().contains(&"Human Review".to_string()));
     }
 
     #[test]
@@ -836,7 +850,7 @@ pub(crate) async fn build_stage_columns(
     project_path: &str,
     query: &StageKanbanQuery,
 ) -> Result<serde_json::Value, WebPlatformError> {
-    use crate::sdlc::kanban::{place_closed, place_open, track_of, StageColumn};
+    use crate::sdlc::kanban::{place_closed_with, place_open, track_of, StageColumn};
 
     let base = ListIssuesOptions {
         author: query.author.clone(),
@@ -981,7 +995,7 @@ pub(crate) async fn build_stage_columns(
             columns[idx(StageColumn::Maintain)]["issues"]
                 .as_array_mut()
                 .unwrap()
-                .push(card(i, place_closed()));
+                .push(card(i, place_closed_with(&i.labels)));
         }
     }
     // Code MRs → 部署; docs MRs are shown as links on issue cards.

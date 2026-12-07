@@ -53,6 +53,8 @@ fn make_running_entry_with_stale_activity(issue: Issue, stale_ms: u64) -> Runnin
         started_at: Instant::now(),
         started_at_utc: Utc::now(),
         cancel_sent_at: None,
+        cancel_reason: None,
+        stage: None,
     }
 }
 
@@ -70,6 +72,8 @@ fn make_running_entry_cancelled(issue: Issue, cancel_elapsed_ms: u64) -> Running
         started_at: Instant::now(),
         started_at_utc: Utc::now(),
         cancel_sent_at: Some(Instant::now() - std::time::Duration::from_millis(cancel_elapsed_ms)),
+        cancel_reason: None,
+        stage: None,
     }
 }
 

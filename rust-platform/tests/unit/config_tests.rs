@@ -10,7 +10,7 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use symphony_platform::config::service_config::{
-    resolve_path, resolve_value, sanitize_workspace_key, CodexConfig, HooksConfig, ServiceConfig,
+    resolve_path, resolve_value, sanitize_workspace_key, HarnessConfig, HooksConfig, ServiceConfig,
     TrackerKind,
 };
 use symphony_platform::config::{load_workflow, parse_workflow, WorkflowLoadError};
@@ -199,7 +199,6 @@ mod service_config_tests {
         assert_eq!(config.tracker_endpoint, "https://api.linear.app/graphql");
         assert_eq!(config.poll_interval_ms, 30_000);
         assert_eq!(config.max_concurrent_agents, 10);
-        assert_eq!(config.max_turns, 20);
         assert_eq!(config.max_retry_backoff_ms, 300_000);
         assert!(config.active_states.contains(&"Todo".to_string()));
         assert!(config.terminal_states.contains(&"Done".to_string()));
@@ -217,15 +216,16 @@ mod service_config_tests {
     }
 
     #[test]
-    fn test_default_codex_config() {
-        let codex = CodexConfig::default();
+    fn test_default_harness_config() {
+        let harness = HarnessConfig::default();
 
         assert_eq!(
-            codex.command,
-            "codex app-server -c 'model_provider=\"kiro\"'"
+            harness.command,
+            "kiro-cli acp --agent-engine v3 --auth-method cli"
         );
-        assert!(codex.approval_policy.is_none());
-        assert_eq!(codex.stall_timeout_ms, 300_000);
+        assert_eq!(harness.stall_timeout_ms, 300_000);
+        assert_eq!(harness.max_tool_runtime_ms, 14_400_000);
+        assert_eq!(harness.handshake_timeout_ms, 120_000);
     }
 
     #[test]

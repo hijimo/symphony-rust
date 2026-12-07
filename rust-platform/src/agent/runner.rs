@@ -1,7 +1,7 @@
 //! Agent Runner — full worker lifecycle for a single issue.
 //!
-//! Orchestrates workspace preparation, prompt construction, Codex session
-//! management, and the multi-turn loop for one issue attempt.
+//! Orchestrates workspace preparation, prompt construction and one harness
+//! run (a single ACP prompt) for one issue attempt.
 //!
 //! SPEC reference: Section 10.7, Section 16.5
 
@@ -21,8 +21,9 @@ use crate::workspace::{
     WorkspaceRunLease,
 };
 
-use super::codex_client::{CodexClient, CodexError, CodexStartOptions, TurnResult};
-use super::{post_run, repo_instructions, validation};
+use super::acp_client::{AcpClient, AcpError, AcpOptions, StopReason};
+use super::run_record::{Redactor, RunRecord, RunStore};
+use super::{harness_env, org_rules, post_run, repo_instructions, stage_guard, validation};
 use crate::models::CodexEventUpdate;
 
 /// Errors from agent runner operations.
@@ -31,8 +32,11 @@ pub enum AgentError {
     #[error("workspace error: {0}")]
     Workspace(#[from] WorkspaceError),
 
-    #[error("codex error: {0}")]
-    Codex(#[from] CodexError),
+    #[error("harness error: {0}")]
+    Harness(#[from] AcpError),
+
+    #[error("harness stopped with {0}")]
+    Stopped(String),
 
     #[error("prompt render error: {0}")]
     PromptRender(String),
@@ -40,14 +44,75 @@ pub enum AgentError {
     #[error("agent run cancelled")]
     Cancelled,
 
-    #[error("issue state refresh failed: {0}")]
-    IssueStateRefreshFailed(String),
-
-    #[error("max turns ({max_turns}) exhausted")]
-    MaxTurnsExhausted { max_turns: u32 },
-
     #[error("read-only repository modified: {0}")]
     ReadOnlyViolation(String),
+}
+
+impl AgentError {
+    /// How the orchestrator treats this error (design §5.6).
+    pub fn outcome(&self) -> RunOutcome {
+        match self {
+            Self::Cancelled | Self::Harness(AcpError::Cancelled) => RunOutcome::Cancelled,
+            Self::Harness(e) if e.is_login_lost() => RunOutcome::LoginLost(e.to_string()),
+            Self::Harness(e) if e.is_transient() => RunOutcome::Transient(e.to_string()),
+            // Checkout and hook failures are mostly GitLab or network
+            // trouble; they must not exhaust the failure budget.
+            Self::Workspace(e) => RunOutcome::Transient(e.to_string()),
+            other => RunOutcome::Failed(other.to_string()),
+        }
+    }
+}
+
+/// Classified end of one run.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunOutcome {
+    /// The prompt ended normally (`end_turn`, `max_tokens`, `max_turn_requests`).
+    Finished,
+    /// Our cancellation token fired.
+    Cancelled,
+    /// Counts against the stage group's failure budget.
+    Failed(String),
+    /// Retried with backoff without counting.
+    Transient(String),
+    /// kiro-cli has no usable login; all dispatch pauses.
+    LoginLost(String),
+}
+
+/// What a run tells the orchestrator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunReport {
+    pub outcome: RunOutcome,
+    /// Terminal commands ended by `agent.max_tool_runtime_ms`, in order.
+    pub timed_out_commands: Vec<String>,
+    pub credit_used: f64,
+    /// Local changes a read-only stage left and Symphony discarded.
+    pub discarded_changes: Vec<String>,
+}
+
+impl RunReport {
+    pub fn new(outcome: RunOutcome) -> Self {
+        Self {
+            outcome,
+            timed_out_commands: Vec::new(),
+            credit_used: 0.0,
+            discarded_changes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct RunExtras {
+    run_id: String,
+    timed_out_commands: Vec<String>,
+    credit_used: f64,
+    context_usage_percent: Option<f64>,
+    steering_documents: Vec<String>,
+    documents_outside: Vec<String>,
+    activity: std::collections::BTreeMap<String, u64>,
+    last_message: Option<String>,
+    commands: Vec<super::run_record::CommandRecord>,
+    discarded_changes: Vec<String>,
+    redactor: Redactor,
 }
 
 /// Build prompt repo contexts from config + marker state (design §6.1).
@@ -223,10 +288,10 @@ pub trait IssueStateRefresher: Send + Sync {
 /// 1. Snapshot config (isolation from hot reload)
 /// 2. Ensure workspace exists
 /// 3. Run before_run hook
-/// 4. Start CodexClient
-/// 5. Turn loop (up to max_turns)
-/// 6. Each turn: check cancel, build prompt, run_turn, refresh issue state
-/// 7. Stop client, run after_run hook
+/// 4. Write the organization rules and start the harness (`AcpClient`)
+/// 5. Send one prompt; multi-turn work happens inside the harness and
+///    continuation across runs is the orchestrator's job
+/// 6. Stop the harness, run after_run hook and post-run checks
 pub struct AgentRunner {
     /// Multi-repo remote API (Rework label events, MR close). `None` in
     /// single-repo mode or when credentials are unavailable.
@@ -236,6 +301,8 @@ pub struct AgentRunner {
     prompt_engine: Arc<PromptEngine>,
     event_tx: mpsc::Sender<CodexEventUpdate>,
     cancel_token: CancellationToken,
+    /// Requirement-flow stage of this run (design §5.3).
+    stage_run: Option<crate::stage::StageRun>,
 }
 
 impl AgentRunner {
@@ -254,12 +321,20 @@ impl AgentRunner {
             prompt_engine,
             event_tx,
             cancel_token,
+            stage_run: None,
         }
     }
 
     /// Inject the multi-repo remote API (tests use a fake).
     pub fn with_repo_api(mut self, api: Arc<dyn RepoApi>) -> Self {
         self.repo_api = Some(api);
+        self
+    }
+
+    /// Stage, run index and failure count of a requirement-flow run; they
+    /// select the stage prompt and fill its variables.
+    pub fn with_stage_run(mut self, run: Option<crate::stage::StageRun>) -> Self {
+        self.stage_run = run;
         self
     }
 
@@ -410,6 +485,75 @@ impl AgentRunner {
         attempt: Option<u32>,
         state_refresher: Arc<dyn IssueStateRefresher>,
     ) -> Result<(), AgentError> {
+        let mut usage = RunExtras::default();
+        self.run_attempt_inner(issue, attempt, state_refresher, &mut usage)
+            .await
+    }
+
+    /// [`run_attempt`](Self::run_attempt) with the classified outcome the
+    /// orchestrator needs (design §5.6).
+    pub async fn run_attempt_report(
+        &self,
+        issue: AgentIssue,
+        attempt: Option<u32>,
+        state_refresher: Arc<dyn IssueStateRefresher>,
+    ) -> RunReport {
+        let mut extras = RunExtras::default();
+        let mut record = RunRecord {
+            issue_id: issue.id.clone(),
+            identifier: issue.identifier.clone(),
+            stage: crate::stage::Stage::parse(&issue.state).map(|s| s.label().to_string()),
+            attempt,
+            started_at: Some(chrono::Utc::now()),
+            ..RunRecord::default()
+        };
+        let result = self
+            .run_attempt_inner(issue, attempt, state_refresher, &mut extras)
+            .await;
+        let outcome = match &result {
+            Ok(()) => RunOutcome::Finished,
+            Err(e) => e.outcome(),
+        };
+        let (kind, reason) = match &outcome {
+            RunOutcome::Finished => ("finished", None),
+            RunOutcome::Cancelled => ("cancelled", None),
+            RunOutcome::Failed(r) => ("failed", Some(r.clone())),
+            RunOutcome::Transient(r) => ("transient", Some(r.clone())),
+            RunOutcome::LoginLost(r) => ("login_lost", Some(r.clone())),
+        };
+        record.run_id = extras.run_id.clone();
+        record.ended_at = Some(chrono::Utc::now());
+        record.outcome = kind.to_string();
+        record.reason = reason;
+        record.credit_used = extras.credit_used;
+        record.context_usage_percent = extras.context_usage_percent;
+        record.steering_documents = std::mem::take(&mut extras.steering_documents);
+        record.documents_outside = std::mem::take(&mut extras.documents_outside);
+        record.activity = std::mem::take(&mut extras.activity);
+        record.last_message = extras.last_message.take();
+        record.commands = std::mem::take(&mut extras.commands);
+        record.discarded_changes = extras.discarded_changes.clone();
+        if !record.run_id.is_empty() {
+            let record = extras.redactor.redact_record(record);
+            if let Err(e) = RunStore::new(self.workspace_mgr.root()).write(&record) {
+                tracing::warn!(issue_id = %record.issue_id, error = %e, "failed to write the run record");
+            }
+        }
+        RunReport {
+            outcome,
+            timed_out_commands: extras.timed_out_commands,
+            credit_used: extras.credit_used,
+            discarded_changes: extras.discarded_changes,
+        }
+    }
+
+    async fn run_attempt_inner(
+        &self,
+        issue: AgentIssue,
+        attempt: Option<u32>,
+        state_refresher: Arc<dyn IssueStateRefresher>,
+        extras: &mut RunExtras,
+    ) -> Result<(), AgentError> {
         // 0. Snapshot config at start (isolation from hot reload)
         let config_snapshot = self.config_holder.load();
         let service_config = &config_snapshot.service;
@@ -430,6 +574,7 @@ impl AgentRunner {
             attempt.unwrap_or(0),
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
         );
+        extras.run_id = run_id.clone();
         let service_instance_id = std::env::var("SYMPHONY_SERVICE_INSTANCE_ID")
             .unwrap_or_else(|_| format!("standalone-{}", std::process::id()));
         let mut specs = service_config.workspace_repos.clone();
@@ -540,16 +685,58 @@ impl AgentRunner {
             )
             .await;
 
-        // 3. Start Codex app-server client
-        let mut client = match CodexClient::start_with(
-            &ws.path,
-            &service_config.codex,
+        // 3. Rules, stage guards, then start the harness (design §5.1–§5.5,
+        // §7.1): Symphony and organization rules, fallback repository rules
+        // while a writable repository has no AGENTS.md, skills, templates.
+        let stage = self
+            .stage_run
+            .map(|r| r.stage)
+            .or_else(|| crate::stage::Stage::parse(&issue.state));
+        let missing_agents = self
+            .repos_without_agents(&ws.path, layout, &checked, &repo_contexts, &stale_repos)
+            .await;
+        let rules = org_rules::RunRules {
+            project: &service_config.tracker_project_slug,
+            stage,
+            missing_agents: &missing_agents,
+            verify_command: service_config.verify_command.as_deref(),
+        };
+        let org = org_rules::OrgConfig::from_env();
+        if let Err(e) = org_rules::write_workspace_rules(&ws.path, &org, &rules).await {
+            tracing::warn!(issue_id = %issue.id, error = %e, "failed to write the harness rules");
+        }
+        if layout == WorkspaceLayout::SingleRoot {
+            if let Err(e) = crate::workspace::repos::write_info_exclude(&ws.path).await {
+                tracing::warn!(issue_id = %issue.id, error = %e, "failed to update .git/info/exclude");
+            }
+        }
+        let read_only = crate::stage::Stage::parse(&issue.state).is_some_and(|s| s.is_read_only());
+        stage_guard::install_hooks(&checked, read_only).await;
+        let start_heads = if read_only {
+            stage_guard::heads(&checked).await
+        } else {
+            Vec::new()
+        };
+        // The harness's own git commands authenticate with its token through
+        // Symphony's askpass helper (design §6.1), not personal helpers.
+        let askpass = self
+            .workspace_mgr
+            .root()
+            .join(".symphony")
+            .join("askpass")
+            .join("git-askpass.sh");
+        if askpass.exists() {
+            if let Some(token) = harness_env::harness_token(std::env::vars()) {
+                env.extend(harness_env::git_credentials(&askpass, &token));
+            }
+        }
+        let run_env = harness_env::current_harness_env(&env);
+        extras.redactor = Redactor::from_env(&run_env);
+        let options = AcpOptions::new(&service_config.harness, &ws.path, run_env);
+        let mut client = match AcpClient::start(
+            options,
+            self.event_tx.clone(),
             self.cancel_token.child_token(),
-            CodexStartOptions {
-                env,
-                developer_instructions: Some(post_run::SAFETY_RULES.to_string()),
-                read_only: false,
-            },
         )
         .await
         {
@@ -558,11 +745,14 @@ impl AgentRunner {
                 tracing::error!(
                     issue_id = %issue.id,
                     error = %e,
-                    "failed to start codex client"
+                    "failed to start harness"
                 );
                 self.workspace_mgr.run_after_run(&ws.path).await;
                 validation::remove_e2e_run(&root, &run_id);
-                return Err(AgentError::Codex(e));
+                return Err(match e {
+                    AcpError::Cancelled => AgentError::Cancelled,
+                    e => AgentError::Harness(e),
+                });
             }
         };
 
@@ -578,19 +768,12 @@ impl AgentRunner {
             None => crate::prompt::ChangeDocsLookup::Unknown,
         };
 
-        // 4. Turn loop
-        let max_turns = service_config.max_turns;
-        let mut turn_number = 1u32;
-        let mut current_issue = issue.clone();
-
+        // 4. One prompt per run.
         let result = self
-            .run_turn_loop(
+            .run_prompt(
                 &mut client,
-                &mut current_issue,
+                &issue,
                 attempt,
-                max_turns,
-                &mut turn_number,
-                &state_refresher,
                 &repo_contexts,
                 instructions.as_deref(),
                 &run_id,
@@ -599,8 +782,41 @@ impl AgentRunner {
             )
             .await;
 
-        // 5. Stop client and run after_run hook
-        client.stop().await;
+        // 5. Stop the harness and run after_run hook
+        client.shutdown().await;
+        let usage = client.usage();
+        let outside = usage.documents_outside(&ws.path);
+        tracing::info!(
+            issue_id = %issue.id,
+            credit_used = usage.credit_used,
+            context_usage_percent = ?usage.context_usage_percent,
+            steering_documents = usage.steering_documents.len(),
+            timed_out_commands = ?client.timed_out_commands(),
+            "harness run finished"
+        );
+        if !outside.is_empty() {
+            tracing::warn!(issue_id = %issue.id, files = ?outside, "harness loaded steering outside the workspace");
+        }
+        extras.credit_used = usage.credit_used;
+        extras.timed_out_commands = client
+            .timed_out_commands()
+            .into_iter()
+            .map(|c| c.command)
+            .collect();
+        extras.context_usage_percent = usage.context_usage_percent;
+        extras.documents_outside = outside;
+        extras.steering_documents = usage.steering_documents;
+        extras.commands = client.command_history();
+        let (activity, last_message) = client.activity();
+        extras.activity = activity;
+        extras.last_message = last_message;
+        drop(client);
+        if read_only {
+            extras.discarded_changes = stage_guard::discard_changes(&checked, &start_heads).await;
+            if !extras.discarded_changes.is_empty() {
+                tracing::warn!(issue_id = %issue.id, changes = ?extras.discarded_changes, "read-only stage left local changes; discarded");
+            }
+        }
         self.workspace_mgr.run_after_run(&ws.path).await;
         validation::remove_e2e_run(&root, &run_id);
 
@@ -628,7 +844,8 @@ impl AgentRunner {
         } else {
             checked.clone()
         };
-        let plan_report = self
+        // The report itself only fed the AI review, which went with codex.
+        let _ = self
             .plan_deviation_check(
                 &issue,
                 layout,
@@ -639,22 +856,6 @@ impl AgentRunner {
                 &state_refresher,
             )
             .await;
-
-        // 5b''. AI review of the PR before human review (P2 design §4 B1).
-        if service_config.review.enabled {
-            self.ai_review_check(
-                &issue,
-                layout,
-                &plan_repos,
-                &repo_contexts,
-                single_spec.as_ref(),
-                service_config,
-                &change_docs,
-                plan_report.as_deref(),
-                &state_refresher,
-            )
-            .await;
-        }
 
         // 5c. Read-only integrity check *after* the agent ran (design §5.3).
         if let Some((ctx, _)) = &multi {
@@ -684,7 +885,6 @@ impl AgentRunner {
                 tracing::info!(
                     issue_id = %issue.id,
                     identifier = %issue.identifier,
-                    turns_completed = turn_number,
                     "agent run completed successfully"
                 );
                 Ok(())
@@ -780,6 +980,46 @@ impl AgentRunner {
                 tracing::warn!(issue_id = %issue.id, error = %e, "failed to read workpad for instruction-file notice")
             }
         }
+    }
+
+    /// Writable repositories whose default branch has no AGENTS.md, as
+    /// workspace-relative paths (`.` for single_root). Repositories whose
+    /// refresh failed this run are left out: their state is unknown.
+    async fn repos_without_agents(
+        &self,
+        workspace: &std::path::Path,
+        layout: WorkspaceLayout,
+        checked: &[post_run::CheckedRepo],
+        repos: &[RepoContext],
+        stale: &std::collections::BTreeSet<String>,
+    ) -> Vec<String> {
+        let mut missing = Vec::new();
+        match layout {
+            WorkspaceLayout::SingleRoot => {
+                if let Some(repo) = checked.first() {
+                    if repo_instructions::agents_md_missing(&repo.dir, &repo.default_branch).await {
+                        missing.push(".".to_string());
+                    }
+                }
+            }
+            WorkspaceLayout::MultiRepo => {
+                for r in repos
+                    .iter()
+                    .filter(|r| r.writable && !stale.contains(&r.alias))
+                {
+                    if repo_instructions::agents_md_missing(
+                        &workspace.join(&r.path),
+                        &r.default_branch,
+                    )
+                    .await
+                    {
+                        missing.push(r.path.clone());
+                    }
+                }
+            }
+            WorkspaceLayout::Legacy => {}
+        }
+        missing
     }
 
     /// AGENTS.md block for layouts where Codex cannot load it by itself
@@ -1017,268 +1257,55 @@ impl AgentRunner {
         ))
     }
 
-    /// Run the AI review when the issue was handed to Human Review (P2 §4 B1).
+    /// Render the run's prompt and send it as the single `session/prompt`.
     #[allow(clippy::too_many_arguments)]
-    async fn ai_review_check(
+    async fn run_prompt(
         &self,
+        client: &mut AcpClient,
         issue: &AgentIssue,
-        layout: WorkspaceLayout,
-        checked: &[post_run::CheckedRepo],
-        repos: &[RepoContext],
-        single: Option<&crate::config::SingleRepoSpec>,
-        service: &crate::config::ServiceConfig,
-        change_docs: &crate::prompt::ChangeDocsLookup,
-        plan_report: Option<&str>,
-        refresher: &Arc<dyn IssueStateRefresher>,
-    ) {
-        if !refresher.supports_workpad() || is_state(&issue.state, &["human review"]) {
-            return;
-        }
-        let refreshed = match refresher.refresh_issue_state(&issue.id).await {
-            Ok(Some(i)) if is_state(&i.state, &["human review"]) => i,
-            _ => return,
-        };
-        let blocked_handoff = refreshed.labels.iter().any(|l| {
-            l == validation::LABEL_VALIDATION_BLOCKED || l == validation::LABEL_BLOCKED_ACCESS
-        });
-        let Some(target) = super::change_docs::doc_target(
-            &issue.identifier,
-            &issue.id,
-            repos,
-            single,
-            &service.tracker_project_slug,
-        ) else {
-            return;
-        };
-        let multi_repo = layout == WorkspaceLayout::MultiRepo;
-        let review_repos: Vec<super::ai_review::ReviewRepo> = checked
-            .iter()
-            .map(|c| super::ai_review::ReviewRepo {
-                alias: c.alias.clone(),
-                dir: c.dir.clone(),
-                default_branch: c.default_branch.clone(),
-                slug: if multi_repo {
-                    repos
-                        .iter()
-                        .find(|r| r.alias == c.alias)
-                        .map(|r| r.slug.clone())
-                        .unwrap_or_default()
-                } else {
-                    target.slug.clone()
-                },
-            })
-            .collect();
-        let primary_alias = if multi_repo {
-            repos
-                .iter()
-                .find(|r| r.role == "primary")
-                .or_else(|| repos.first())
-                .map(|r| r.alias.clone())
-        } else {
-            checked.first().map(|c| c.alias.clone())
-        };
-        let Some(primary_alias) = primary_alias else {
-            return;
-        };
-        let primary_dir = review_repos
-            .iter()
-            .find(|r| r.alias == primary_alias)
-            .map(|r| r.dir.clone());
-        let (docs, doc_refs): (Vec<std::path::PathBuf>, Vec<String>) =
-            match (change_docs, primary_dir) {
-                (crate::prompt::ChangeDocsLookup::Present(d), Some(dir)) => d
-                    .files
-                    .iter()
-                    .map(|f| {
-                        let short: String = f.blob_sha.chars().take(12).collect();
-                        (
-                            dir.join(&target.repo_dir).join(&f.name),
-                            format!("{}@{short}", f.name),
-                        )
-                    })
-                    .unzip(),
-                _ => (Vec::new(), Vec::new()),
-            };
-        let org_home = super::ai_review::org_home(|k| std::env::var_os(k));
-        let input = super::ai_review::ReviewInput {
-            issue_id: &issue.id,
-            repos: &review_repos,
-            primary_alias: &primary_alias,
-            codex: &service.codex,
-            timeout: std::time::Duration::from_millis(service.review.timeout_ms),
-            docs: &docs,
-            doc_refs: &doc_refs,
-            plan_check: plan_report,
-            org_home: org_home.as_deref(),
-            // The issue is no longer active, so reconciliation may cancel the
-            // worker's token; the review uses its own, bounded by `timeout`.
-            cancel: CancellationToken::new(),
-        };
-        let Some(outcome) = super::ai_review::run(refresher.as_ref(), &input).await else {
-            return;
-        };
-        let decision = super::ai_review::block_decision(&service.review, &outcome, blocked_handoff);
-        tracing::info!(
-            issue_id = %issue.id,
-            round = outcome.round,
-            important = ?outcome.important,
-            nit = ?outcome.nit,
-            ?decision,
-            "AI review finished"
-        );
-        let unresolved = [super::ai_review::LABEL_UNRESOLVED.to_string()];
-        match decision {
-            super::ai_review::BlockDecision::SendBack => {
-                let _ = refresher.remove_labels(&issue.id, &unresolved).await;
-                if let Err(e) = refresher.set_issue_state(&issue.id, "In Progress").await {
-                    tracing::warn!(issue_id = %issue.id, error = %e, "AI review: moving back to In Progress failed");
-                }
-            }
-            super::ai_review::BlockDecision::Unresolved => {
-                let _ = refresher.add_labels(&issue.id, &unresolved).await;
-            }
-            super::ai_review::BlockDecision::Clear => {
-                let _ = refresher.remove_labels(&issue.id, &unresolved).await;
-            }
-            super::ai_review::BlockDecision::Keep => {}
-        }
-    }
-
-    /// Internal turn loop implementation.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_turn_loop(
-        &self,
-        client: &mut CodexClient,
-        current_issue: &mut AgentIssue,
         attempt: Option<u32>,
-        max_turns: u32,
-        turn_number: &mut u32,
-        state_refresher: &Arc<dyn IssueStateRefresher>,
         repos: &[RepoContext],
         repo_instructions: Option<&str>,
         run_id: &str,
         change_docs: &crate::prompt::ChangeDocsLookup,
         layout: WorkspaceLayout,
     ) -> Result<(), AgentError> {
-        loop {
-            // Check cancellation before each turn
-            if self.cancel_token.is_cancelled() {
-                tracing::info!(
-                    issue_id = %current_issue.id,
-                    turn = *turn_number,
-                    "agent run cancelled"
-                );
-                return Err(AgentError::Cancelled);
+        if self.cancel_token.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        let mut prompt = self
+            .prompt_engine
+            .render_with_repos_ext(
+                &issue.to_prompt_context(),
+                attempt,
+                1,
+                1,
+                repos,
+                &crate::prompt::RunGlobals {
+                    run_id: run_id.to_string(),
+                    workspace_layout: layout.as_str().to_string(),
+                    change_docs: change_docs.clone(),
+                    stage: self
+                        .stage_run
+                        .and_then(|r| r.prompt_key())
+                        .map(str::to_string),
+                    run_index: self.stage_run.map_or(1, |r| r.run_index),
+                    failure_count: self.stage_run.map_or(0, |r| r.failure_count),
+                },
+            )
+            .map_err(|e| AgentError::PromptRender(e.to_string()))?;
+        if let Some(block) = repo_instructions {
+            prompt = format!("{block}\n{prompt}");
+        }
+        tracing::info!(issue_id = %issue.id, "sending prompt to harness");
+        match client.prompt(&prompt).await {
+            Ok(StopReason::EndTurn | StopReason::MaxTokens | StopReason::MaxTurnRequests) => Ok(()),
+            Ok(StopReason::Cancelled) | Err(AcpError::Cancelled) => Err(AgentError::Cancelled),
+            Ok(other) => {
+                tracing::warn!(issue_id = %issue.id, stop_reason = %other.as_str(), "harness stopped without finishing");
+                Err(AgentError::Stopped(other.as_str().to_string()))
             }
-
-            // Build prompt for this turn
-            let prompt_context = current_issue.to_prompt_context();
-            let mut prompt = self
-                .prompt_engine
-                .render_with_repos_ext(
-                    &prompt_context,
-                    attempt,
-                    *turn_number,
-                    max_turns,
-                    repos,
-                    &crate::prompt::RunGlobals {
-                        run_id: run_id.to_string(),
-                        workspace_layout: layout.as_str().to_string(),
-                        change_docs: change_docs.clone(),
-                    },
-                )
-                .map_err(|e| AgentError::PromptRender(e.to_string()))?;
-            if *turn_number == 1 {
-                if let Some(block) = repo_instructions {
-                    prompt = format!("{block}\n{prompt}");
-                }
-            }
-
-            tracing::info!(
-                issue_id = %current_issue.id,
-                turn = *turn_number,
-                max_turns,
-                "executing turn"
-            );
-
-            // Execute the turn
-            let turn_result = client
-                .run_turn(&prompt, &current_issue.id, &self.event_tx)
-                .await?;
-
-            // Handle turn result
-            match turn_result {
-                TurnResult::Completed => {
-                    tracing::info!(
-                        issue_id = %current_issue.id,
-                        turn = *turn_number,
-                        "turn completed successfully"
-                    );
-                }
-                TurnResult::Failed { reason } => {
-                    tracing::warn!(
-                        issue_id = %current_issue.id,
-                        turn = *turn_number,
-                        reason = %reason,
-                        "turn failed"
-                    );
-                    return Err(AgentError::Codex(CodexError::TurnFailed { reason }));
-                }
-                TurnResult::InputRequired => {
-                    tracing::warn!(
-                        issue_id = %current_issue.id,
-                        turn = *turn_number,
-                        "turn requires user input (not supported)"
-                    );
-                    return Err(AgentError::Codex(CodexError::TurnInputRequired));
-                }
-            }
-
-            // Refresh issue state after turn (SPEC Section 16.5 REQUIRED)
-            match state_refresher.refresh_issue_state(&current_issue.id).await {
-                Err(e) => {
-                    tracing::error!(
-                        issue_id = %current_issue.id,
-                        error = %e,
-                        "failed to refresh issue state"
-                    );
-                    return Err(AgentError::IssueStateRefreshFailed(e));
-                }
-                Ok(None) => {
-                    // Issue not found — treat as no longer active
-                    tracing::info!(
-                        issue_id = %current_issue.id,
-                        "issue not found during state refresh, ending run"
-                    );
-                    return Ok(());
-                }
-                Ok(Some(updated)) => {
-                    // Check if issue is still active
-                    if state_refresher.is_terminal_state(&updated.state)
-                        || !state_refresher.is_active_state(&updated.state)
-                    {
-                        tracing::info!(
-                            issue_id = %current_issue.id,
-                            new_state = %updated.state,
-                            "issue no longer active, ending run"
-                        );
-                        return Ok(());
-                    }
-                    *current_issue = updated;
-                }
-            }
-
-            // Check max turns
-            if *turn_number >= max_turns {
-                tracing::info!(
-                    issue_id = %current_issue.id,
-                    max_turns,
-                    "max turns reached"
-                );
-                return Err(AgentError::MaxTurnsExhausted { max_turns });
-            }
-
-            *turn_number += 1;
+            Err(e) => Err(AgentError::Harness(e)),
         }
     }
 }

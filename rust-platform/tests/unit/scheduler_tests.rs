@@ -70,6 +70,8 @@ fn make_running_entry(issue: Issue) -> RunningEntry {
         started_at: Instant::now(),
         started_at_utc: Utc::now(),
         cancel_sent_at: None,
+        cancel_reason: None,
+        stage: None,
     }
 }
 

@@ -206,9 +206,10 @@ worker:
 | `SYMPHONY_WORKSPACE_ROOT` | web-platform | 工作空间根目录 |
 | `ADMIN_INIT_PASSWORD` | web-platform | 首次启动 admin 初始密码 |
 | `RUST_LOG` | 两者 | 日志级别（tracing EnvFilter 格式） |
-| `AZURE_OPENAI_BASEURL` | web-platform | AI 服务 API 端点（设置后启用 AI 功能） |
-| `AZURE_OPENAI_API_KEY` | web-platform | AI 服务 API 密钥 |
-| `AZURE_OPENAI_MODEL` | web-platform | AI 模型名称，默认 `gpt-5.5` |
+| `AI_BASE_URL` | web-platform | LLM API 端点（与 `AI_API_KEY` 都设置后启用 AI 功能）；以 `/v1` 结尾为 OpenAI 兼容服务，否则为 Azure OpenAI |
+| `AI_API_KEY` | web-platform | LLM API 密钥 |
+| `AI_MODEL` | web-platform | 模型名称（Azure 为部署名），默认 `gpt-5.5` |
+| `AZURE_OPENAI_BASEURL`、`AZURE_OPENAI_API_KEY`、`AZURE_OPENAI_MODEL` | web-platform | 旧名称，对应的 `AI_*` 未设置时使用 |
 | `AI_MODEL_FAMILY` | web-platform | 模型系列：`legacy` 或 `gpt5`（影响参数格式） |
 | `AI_MAX_TOKENS` | web-platform | AI 生成最大 token 数，默认 `4096` |
 | `AI_RATE_LIMIT_PER_MINUTE` | web-platform | 每用户每分钟 AI 请求限制，默认 `10` |

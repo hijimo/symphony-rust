@@ -119,6 +119,10 @@ pub struct LiveSession {
     pub last_reported_output_tokens: u64,
     pub last_reported_total_tokens: u64,
     pub turn_count: u32,
+    /// Credits the harness reported for this run so far.
+    pub credit_used: f64,
+    /// Latest client-terminal command still running (redacted).
+    pub current_command: Option<String>,
 }
 
 impl LiveSession {
@@ -141,6 +145,8 @@ impl LiveSession {
             last_reported_output_tokens: 0,
             last_reported_total_tokens: 0,
             turn_count: 0,
+            credit_used: 0.0,
+            current_command: None,
         }
     }
 
@@ -197,6 +203,21 @@ pub struct RunningEntry {
     pub started_at_utc: DateTime<Utc>,
     /// When cancel signal was sent (for hard deadline enforcement).
     pub cancel_sent_at: Option<Instant>,
+    /// Why Symphony cancelled the run; decides how its end is counted.
+    pub cancel_reason: Option<CancelReason>,
+    /// Stage the run started in (requirement flow only).
+    pub stage: Option<crate::stage::Stage>,
+}
+
+/// Why Symphony cancelled a running worker (design §5.4, §5.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelReason {
+    /// No activity for `stall_timeout_ms`: counts as a failure.
+    Stall,
+    /// The issue left the dispatch state, got blocked or was closed.
+    StateChanged,
+    /// kiro-cli lost its login: not counted.
+    LoginLost,
 }
 
 // ---------------------------------------------------------------------------
@@ -321,6 +342,8 @@ pub struct CodexEventUpdate {
     pub thread_id: Option<String>,
     /// Turn ID from the codex event.
     pub turn_id: Option<String>,
+    /// Credits used by the harness so far in this run (kiro reports no tokens).
+    pub credit_used: Option<f64>,
 }
 
 /// Events received by the orchestrator event loop.
@@ -333,6 +356,15 @@ pub enum OrchestratorEvent {
     WorkerExitNormal { issue_id: String },
     /// Worker exited abnormally (error, needs exponential backoff retry).
     WorkerExitAbnormal { issue_id: String, error: String },
+    /// Worker finished with a classified outcome (design §5.6).
+    WorkerReport {
+        issue_id: String,
+        report: Box<crate::agent::RunReport>,
+    },
+    /// Result of the periodic `kiro-cli whoami` while dispatch is paused.
+    LoginProbe { ok: bool },
+    /// Operator asked to resume dispatch (inbox "恢复").
+    ResumeDispatch,
     /// Codex event update (token counters, activity, rate limits).
     CodexUpdate {
         issue_id: String,

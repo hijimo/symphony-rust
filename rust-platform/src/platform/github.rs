@@ -132,7 +132,8 @@ impl GithubAdapter {
 
     /// Converts a GitHub issue API response into our standardized `Issue` type.
     fn convert_issue(&self, gh: GhIssue) -> Issue {
-        let workflow_state = if gh.state.eq_ignore_ascii_case("closed") {
+        let closed = gh.state.eq_ignore_ascii_case("closed");
+        let workflow_state = if closed {
             // GitHub's closed state is authoritative. Closed issues often retain
             // workflow labels, so label-derived active states must not win here.
             Some(self.inferred_closed_issue_state())
@@ -151,6 +152,7 @@ impl GithubAdapter {
             url: gh.html_url,
             assignee: gh.assignee.map(|u| u.login),
             workflow_state,
+            closed,
             branch_name,
             priority: None,
             labels,

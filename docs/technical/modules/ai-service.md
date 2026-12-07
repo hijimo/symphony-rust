@@ -41,13 +41,13 @@ Handler 转发 SSE 事件给前端
 
 ## 模型配置
 
-AI 服务通过环境变量配置，两个必填变量均设置时服务才启用：
+AI 服务通过环境变量配置，两个必填变量均设置时服务才启用。旧的 `AZURE_OPENAI_BASEURL`、`AZURE_OPENAI_API_KEY`、`AZURE_OPENAI_MODEL` 仍然有效，新变量优先；值为空视为未设置。新建需求对话会调用工具，模型需要支持 function calling。
 
 | 环境变量 | 必填 | 说明 |
 |----------|------|------|
-| `AZURE_OPENAI_BASEURL` | 是（启用 AI） | API 端点，支持 Azure OpenAI 和 OpenAI-compatible 端点 |
-| `AZURE_OPENAI_API_KEY` | 是（启用 AI） | API 密钥 |
-| `AZURE_OPENAI_MODEL` | 否 | 模型名称，默认 `gpt-5.5` |
+| `AI_BASE_URL` | 是（启用 AI） | API 端点。以 `/v1` 结尾时按 OpenAI 兼容协议调用，否则按 Azure OpenAI 部署调用 |
+| `AI_API_KEY` | 是（启用 AI） | API 密钥 |
+| `AI_MODEL` | 否 | 模型名称（Azure 为部署名），默认 `gpt-5.5` |
 | `AI_MODEL_FAMILY` | 否 | 模型系列：`legacy`（GPT-4 等）或 `gpt5`（GPT-5/推理模型） |
 | `AI_MAX_TOKENS` | 否 | 最大生成 token 数，默认 `4096` |
 | `AI_RATE_LIMIT_PER_MINUTE` | 否 | 每用户每分钟请求限制，默认 `10` |
@@ -64,19 +64,19 @@ AI 服务通过环境变量配置，两个必填变量均设置时服务才启�
 
 ```bash
 # Azure OpenAI
-AZURE_OPENAI_BASEURL=https://<resource-name>.openai.azure.com
-AZURE_OPENAI_API_KEY=<azure-api-key>
-AZURE_OPENAI_MODEL=<deployment-name>
+AI_BASE_URL=https://<resource-name>.openai.azure.com
+AI_API_KEY=<azure-api-key>
+AI_MODEL=<deployment-name>
 
 # OpenAI 官方 API
-AZURE_OPENAI_BASEURL=https://api.openai.com/v1
-AZURE_OPENAI_API_KEY=<openai-api-key>
-AZURE_OPENAI_MODEL=gpt-4o
+AI_BASE_URL=https://api.openai.com/v1
+AI_API_KEY=<openai-api-key>
+AI_MODEL=gpt-4o
 
 # 其他 OpenAI-compatible 端点（如 Ollama、vLLM）
-AZURE_OPENAI_BASEURL=http://localhost:11434/v1
-AZURE_OPENAI_API_KEY=ollama
-AZURE_OPENAI_MODEL=llama3
+AI_BASE_URL=http://localhost:11434/v1
+AI_API_KEY=ollama
+AI_MODEL=llama3
 ```
 
 ---
@@ -171,7 +171,7 @@ Response:
 
 | 错误场景 | HTTP 状态码 | 说明 |
 |----------|-------------|------|
-| AI 服务未配置 | `503 Service Unavailable` | `AZURE_OPENAI_BASEURL` 或 `AZURE_OPENAI_API_KEY` 未设置 |
+| AI 服务未配置 | `503 Service Unavailable` | `AI_BASE_URL` 或 `AI_API_KEY` 未设置（旧名 `AZURE_OPENAI_*` 也未设置） |
 | 用户限流 | `429 Too Many Requests` | 超过每用户每分钟限制 |
 | 全局限流 | `429 Too Many Requests` | 超过全局每分钟限制 |
 | API 认证失败 | `502 Bad Gateway` | AI API 返回 401/403 |

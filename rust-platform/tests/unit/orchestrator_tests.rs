@@ -141,6 +141,7 @@ mod sort_for_dispatch {
             url: format!("https://example.com/issues/{}", id),
             assignee: None,
             workflow_state: Some("workflow::todo".to_string()),
+            closed: false,
             branch_name: format!("issue-{}", id),
             priority,
             labels: vec!["workflow::todo".to_string()],
@@ -192,11 +193,7 @@ mod should_dispatch {
 
         // Check blocker rules for specific states
         let state_key = state.replace("workflow::", "");
-        if blocker_check_states.contains(&state_key) && !issue.blocked_by.is_empty() {
-            return false;
-        }
-
-        true
+        !blocker_check_states.contains(&state_key) || issue.blocked_by.is_empty()
     }
 
     #[test]

@@ -32,6 +32,8 @@ pub struct AppState {
     pub query_tx: Arc<mpsc::Sender<OrchestratorQuery>>,
     /// Channel for sending operational events to the orchestrator.
     pub event_tx: Arc<mpsc::Sender<OrchestratorEvent>>,
+    /// Run records (design §5.8); `None` when the server has no workspace root.
+    pub runs: Option<Arc<crate::agent::run_record::RunStore>>,
 }
 
 /// Query messages sent from HTTP handlers to the orchestrator.
@@ -52,6 +54,8 @@ pub enum OrchestratorQuery {
 pub enum OrchestratorEvent {
     /// Trigger an immediate poll + reconciliation cycle.
     ForceRefresh,
+    /// Resume dispatch after a lost login was fixed (design §5.6).
+    ResumeDispatch,
 }
 
 // --- Response types (SPEC Section 13.7.2) ---
@@ -65,6 +69,12 @@ pub struct StateResponse {
     pub retrying: Vec<RetryRow>,
     pub codex_totals: CodexTotalsJson,
     pub rate_limits: Option<serde_json::Value>,
+    /// Why dispatch is paused (lost kiro-cli login), `None` while running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch_paused: Option<String>,
+    /// Things people should look at (inbox system alerts).
+    #[serde(default)]
+    pub alerts: Vec<crate::orchestrator::Alert>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -86,6 +96,10 @@ pub struct RunningRow {
     pub started_at: String,
     pub last_event_at: Option<String>,
     pub tokens: TokensJson,
+    /// Credits the harness used in this run so far.
+    pub credit_used: f64,
+    /// Terminal command the harness is running now, if any (redacted).
+    pub current_command: Option<String>,
 }
 
 /// A single retry queue row in the state response.
@@ -155,6 +169,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(dashboard_handler))
         .route("/api/v1/state", get(get_state_handler))
         .route("/api/v1/refresh", post(refresh_handler))
+        .route("/api/v1/resume", post(resume_handler))
+        .route("/api/v1/runs", get(runs_handler))
         .route("/api/v1/{identifier}", get(get_issue_handler))
         .with_state(state)
 }
@@ -255,6 +271,41 @@ async fn get_issue_handler(
         )
             .into_response(),
     }
+}
+
+/// Query of `GET /api/v1/runs`.
+#[derive(Debug, serde::Deserialize)]
+pub struct RunsQuery {
+    pub issue: String,
+    pub limit: Option<usize>,
+}
+
+/// GET /api/v1/runs?issue=<id>&limit=<n> — run records, newest first.
+pub async fn runs_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<RunsQuery>,
+) -> Response {
+    let Some(store) = &state.runs else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError {
+                error: ApiErrorDetail {
+                    code: "runs_unavailable".into(),
+                    message: "run records are not configured".into(),
+                },
+            }),
+        )
+            .into_response();
+    };
+    let issue = q.issue.trim_start_matches('#').to_string();
+    let runs = store.list(&issue, q.limit.unwrap_or(50).min(500));
+    Json(serde_json::json!({ "issue": issue, "runs": runs })).into_response()
+}
+
+/// POST /api/v1/resume — Resume dispatch after the login was fixed.
+async fn resume_handler(State(state): State<AppState>) -> StatusCode {
+    let _ = state.event_tx.send(OrchestratorEvent::ResumeDispatch).await;
+    StatusCode::ACCEPTED
 }
 
 /// POST /api/v1/refresh — Trigger immediate poll + reconciliation.
@@ -402,6 +453,8 @@ mod tests {
                     output_tokens: 800,
                     total_tokens: 2000,
                 },
+                credit_used: 1.5,
+                current_command: Some("cargo test".into()),
             }],
             retrying: vec![],
             codex_totals: CodexTotalsJson {
@@ -411,7 +464,46 @@ mod tests {
                 seconds_running: 1834.2,
             },
             rate_limits: None,
+            dispatch_paused: None,
+            alerts: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn runs_endpoint_lists_records_of_an_issue() {
+        use crate::agent::run_record::{RunRecord, RunStore};
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::new(dir.path());
+        store
+            .write(&RunRecord {
+                run_id: "run-1".into(),
+                issue_id: "42".into(),
+                outcome: "finished".into(),
+                ..RunRecord::default()
+            })
+            .unwrap();
+        let (qtx, _qrx) = mpsc::channel(1);
+        let (etx, _erx) = mpsc::channel(1);
+        let state = AppState {
+            query_tx: Arc::new(qtx),
+            event_tx: Arc::new(etx),
+            runs: Some(Arc::new(store)),
+        };
+        let resp = runs_handler(
+            State(state),
+            axum::extract::Query(RunsQuery {
+                issue: "#42".into(),
+                limit: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["issue"], "42");
+        assert_eq!(v["runs"][0]["run_id"], "run-1");
     }
 
     #[test]

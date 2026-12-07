@@ -52,6 +52,13 @@ impl TestApp {
         let db_path = dir.path().join("test.db");
         let pool = init_pool(db_path.to_str().unwrap());
         let repo = SqliteRepository::new(pool);
+        // No automatic onboarding issues against gitlab.com in tests.
+        web_platform::repository::SystemConfigRepository::update_system_configs(
+            &repo,
+            &[(web_platform::sdlc::symphony_issues::KEY_ENABLED, "false")],
+        )
+        .await
+        .unwrap();
 
         let admin_hash = hash_password("admin123").unwrap();
         let admin = repo
