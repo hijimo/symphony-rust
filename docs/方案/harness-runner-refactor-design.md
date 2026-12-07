@@ -956,7 +956,7 @@ P1 中实测的结论见附录 C.8：
 | 55 | 内部接口的 token 按项目派生（加密密钥对项目 id 做 HMAC），不落库；web-platform 重启后不变，一个 rust-platform 进程只能读自己项目的审批记录 | 附录 D.2 |
 | 56 | 审批记录接口对 Symphony 已知的项目总是返回 200，即使没有任何审批，因为 rust-platform 判断 fast label 时需要审批人名单 | 附录 D.2 |
 | 57 | 人在 Symphony 中的操作用项目 token 写 GitLab，评论中写明操作人。rust-platform 运行后校验 label 时，如果 web-platform 记录了运行期间人的操作（`human_actions`），就保留这次 label 变化 | 3.2、3.5、附录 D.2 |
-| 58 | 相似 issue 由 Symphony 拉取最近 180 天更新的 issue，按字符二元组的重合比例排序；GitLab 的关键词检索对中文标题召回不足 | 4.2 |
+| 58 | 相似 issue 由 Symphony 拉取最近 180 天更新的 issue，按字符二元组的重合比例排序；GitLab 的关键词检索对中文标题召回不足。得分取两者中的大值：查询（标题加"目标"或"现象"）的二元组在对方标题和描述中出现的比例；对方标题（至少 4 个二元组）的二元组在查询中出现的比例。后者是真实 LLM 起草后加的：起草出的"目标"很长，同一主题的旧 issue 只覆盖其中一小部分，按前者计分会漏掉 | 4.2 |
 | 59 | harness 设置（MCP、验证命令、追加受保护路径、单条命令上限、harness token）存在单独的表中，只渲染进 web-platform 生成的 GitLab WORKFLOW；自定义 WORKFLOW 不改动 | 5.1、6.2、附录 D.4 |
 | 60 | harness token 的账户必须正好是 Developer。rust-platform 把这个账户和项目 token 账户都当作 agent；harness 自己的 git 命令只用 Symphony 的 askpass，不用个人凭据（如钥匙串） | 6.1、附录 B |
 | 61 | 权限：退回到 Spec 需要 G2 审批人，退回到 Plan 需要 G3 审批人；取消需求需要项目 owner、提需求的人或 G1 审批人；Merge Review 的确认和退回需要 GitLab Maintainer | 3.5、6.2 |
@@ -1263,10 +1263,17 @@ P4 只新增，不删除旧代码（决策 64）。新流程只对 GitLab 项目
 - 用临时分支和 MR !18 实测：先有带 CI 的提交，再提交删除 `.gitlab-ci.yml`，新 head 没有 pipeline，但 MR 的 `head_pipeline` 仍是旧提交的 pending pipeline。原来的合并器在 sha 不一致时一直等待，选择"删除 CI 配置"后需求会永远停在 Merging。改为按 head 的完整 sha 查 pipeline（`pipelines?sha=` 只接受完整 sha），查不到时等待 10 分钟后跳过（`a_head_without_its_own_pipeline_is_merged_after_a_grace_period`、`the_heads_own_pipeline_counts_when_gitlab_reports_an_older_one`）。探针 MR 已关闭，分支已删除。
 - orchestrator 中的 panic 让整个 rust-platform 退出，并在重启后的同一个需求上再次退出。改为决策 66：只暂停出错的需求并告警（`a_panic_on_one_issue_only_pauses_that_issue`、`a_paused_issue_is_retried_after_the_backoff`）。
 - 流式 AI 调用把错误响应按字节截到 200，中文错误内容会让请求 panic，改为按字符截取（`an_error_body_in_chinese_is_cut_without_panicking`）。LLM 配置改为 `AI_*`（决策 67）。
-- 修复后：`cargo test --workspace --no-fail-fast` 87 个测试目标，1581 个通过（比上面多 14 个），1 个失败（仍是基线中的 `partial_clone_checkout_authenticates_lazy_blob_fetch`），69 个忽略；vitest 50 个文件、349 个测试通过（多 4 个）；`npm run build`、fmt、clippy 通过。
+- 修复后：`cargo test --workspace --no-fail-fast` 87 个测试目标，1582 个通过（比上面多 15 个），1 个失败（仍是基线中的 `partial_clone_checkout_authenticates_lazy_blob_fetch`），69 个忽略；vitest 50 个文件、349 个测试通过（多 4 个）；`npm run build`、fmt、clippy 通过。
+
+**真实 LLM**（qwen4-max，团队的 aihub 网关，OpenAI 兼容协议；`AI_*` 配置见决策 67）：
+- 网关接受标准的 chat completions 请求、流式输出和两轮工具调用（assistant 消息 `content` 为 null 加 `tool_calls`，再加 `tool` 消息），不需要适配。
+- 新建需求 #58：第一轮对话 18.8 秒，模型依次调用 `read_file` 三次、`search_issues`、`update_draft`，核对了 README 和测试后写出完整草稿，并问了两个问题；第二轮回答后更新草稿。提交通过模板检查，准入检查评论由模型写出查重、边界、里程碑、风险和缺失信息。
+- 第一次的准入检查没有列出 #50（"新增晚安曲"，同一主题）：模型起草的"目标"很长，#50 只覆盖查询二元组的 20%，低于 0.3。改为决策 58 中的计分后，#54、#50 分别为 67%、64%，项目中其他 issue 不超过 22%；重新生成的准入检查指出 #50 可能重复（`a_long_drafted_query_still_finds_an_issue_with_the_same_title_topic`）。
+- 告警信号：用 generic 来源推送一条带假 token 的告警，在看板上点"生成 intent"，30 秒后生成 #59（缺陷模板），"证据"一节是脱敏后的代码块（token 显示为 `[已脱敏]`），模型起草了复现步骤和期望结果。准入检查指出告警中的任务在架构文档中不存在，怀疑误投。
+- 旧的"AI 生成 Issue"流式接口用同一配置也正常。
+- #58、#59 在 Symphony 中取消；两个测试用的信号 key 已吊销。
 
 **尚未覆盖**：
-- 新建需求对话、准入检查的 AI 判断和告警信号起草还没有用真实 LLM 跑过：本机原有的 Azure OpenAI key 无效（返回 401），新的 `AI_*` 配置（决策 67）等待接入团队现在使用的模型服务。AI 失败时，准入检查评论中写的是失败原因。
 - 项目有 `.gitlab-ci.yml` 而实例没有 runner 时，GitLab 判定 job 失败之前（本次约 1 小时 44 分钟），合并器只是等待，收件箱看不到。判定之后按决策 65 处理。
 - 已有的普通 GitLab issue 没有"转为需求"的入口，只能通过新建需求页面或打上阶段 label 进入流程。
 - 本机 kiro-cli 加载了 `~/.kiro/steering` 下的用户级 steering，运行记录中有个人配置告警。上线条件要求在干净的部署机器上核对。
