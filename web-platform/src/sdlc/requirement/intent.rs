@@ -35,6 +35,8 @@ const MAX_MESSAGE_CHARS: usize = 8_000;
 pub const MAX_UPLOAD: usize = 10 * 1024 * 1024;
 const SIMILAR_LIMIT: usize = 10;
 const SIMILAR_MIN_SCORE: f64 = 0.3;
+/// Titles with fewer character pairs are not compared on their own.
+const MIN_TITLE_PAIRS: usize = 4;
 
 fn clip(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -265,7 +267,18 @@ pub async fn similar(ctx: &Ctx, query: &str, exclude: Option<u64>) -> Result<Vec
         .filter_map(|i| {
             let desc: String = i.description.chars().take(2000).collect();
             let theirs = bigrams(&format!("{} {desc}", i.title));
-            let score = q.intersection(&theirs).count() as f64 / q.len() as f64;
+            let shared = q.intersection(&theirs).count() as f64 / q.len() as f64;
+            // A long drafted query shares only a small part of its pairs
+            // with an older issue about the same thing; that issue's title
+            // (a summary) is then mostly contained in the query. Very short
+            // titles would match anything.
+            let title = bigrams(&i.title);
+            let title_covered = if title.len() >= MIN_TITLE_PAIRS {
+                title.intersection(&q).count() as f64 / title.len() as f64
+            } else {
+                0.0
+            };
+            let score = shared.max(title_covered);
             (score >= SIMILAR_MIN_SCORE).then(|| Similar {
                 iid: i.iid,
                 stage: Stage::from_labels(&i.labels),

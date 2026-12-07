@@ -169,6 +169,36 @@ async fn similar_issues_match_title_and_description() {
 }
 
 #[tokio::test]
+async fn a_long_drafted_query_still_finds_an_issue_with_the_same_title_topic() {
+    // Found with a real LLM: the drafted 目标 is long, so only a small share
+    // of its character pairs appear in an older issue about the same thing.
+    let app = ReqApp::new().await;
+    let old = app.gitlab.add_issue(
+        "新增晚安曲，并让测试覆盖所有歌曲",
+        "## 背景\n根目录只有 music.txt。\n## 目标\n新增 lullaby.txt，测试遍历根目录的每首歌。",
+        &[],
+    );
+    app.gitlab.close(old);
+    app.gitlab
+        .add_issue("[E2E Test] Create a hello.txt file", "hello", &[]);
+    let query = "歌曲集新增晚安曲 songs/goodnight.txt（中文歌词），并更新 README 清单与测试覆盖 \
+        仓库中存在 UTF-8 编码的音符字符画文件 songs/goodnight.txt（晚安曲），歌词为中文，风格与现有歌曲一致，\
+        具体文案实现时自由创作。README「歌曲清单」表格新增一行，列出 songs/goodnight.txt，中文名为\"晚安曲\"。\
+        测试将 goodnight.txt 纳入必需歌曲集合，且其内容满足既有歌曲约束。";
+    let (st, v) = app
+        .get(&app.req(&format!("/new/similar?q={}", urlencoding::encode(query))))
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let iids: Vec<u64> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["iid"].as_u64().unwrap())
+        .collect();
+    assert_eq!(iids, vec![old], "{v}");
+}
+
+#[tokio::test]
 async fn submit_checks_the_template_creates_the_issue_and_the_admission_check() {
     let app = ReqApp::new().await;
     app.gitlab
